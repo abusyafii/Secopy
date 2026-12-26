@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=Secopy
+GenericName=Clipboard Manager
+Comment=Fast, secure, keyboard-first clipboard manager written in Rust
+Exec=secopy
+Icon=secopy
+Terminal=false
+Type=Application
+Categories=Utility;Qt;GTK;
+Keywords=clipboard;history;copy;paste;secopy;
+StartupWMClass=secopy
+X-GNOME-UsesNotifications=true

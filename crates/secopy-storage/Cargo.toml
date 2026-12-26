@@ -1,0 +1,23 @@
+[package]
+name = "secopy-storage"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "SQLite and content-addressed blob persistence layer for Secopy"
+
+[dependencies]
+blake3.workspace = true
+chrono.workspace = true
+rusqlite.workspace = true
+secopy-core.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum StorageError {
+    #[error("SQLite error: {0}")]
+    Sql(#[from] rusqlite::Error),
+
+    #[error("I/O error: {0}")]
+    Io(#[from] std::io::Error),
+
+    #[error("storage mutex poisoned")]
+    LockPoisoned,
+
+    #[error("tab not found: {0}")]
+    TabNotFound(i64),
+
+    #[error("item not found: {0}")]
+    ItemNotFound(i64),
+
+    #[error("cannot delete default tab")]
+    CannotDeleteDefaultTab,
+
+    #[error("invalid tab name: {0}")]
+    InvalidTabName(String),
+
+    #[error("tab already exists: {0}")]
+    DuplicateTabName(String),
+}
+
+pub type Result<T> = std::result::Result<T, StorageError>;

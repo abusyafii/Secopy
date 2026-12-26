@@ -1,0 +1,6 @@
+{
+  "name": "Secopy Clipboard Monitor",
+  "description": "Forwards GNOME Wayland clipboard changes to active Secopy sessions over D-Bus.",
+  "uuid": "secopy-clipboard@abusyafii.github.io",
+  "shell-version": ["45", "46", "47", "48", "49", "50"]
+}

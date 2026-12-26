@@ -1,0 +1,25 @@
+[package]
+name = "secopy-platform"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Cross-platform OS integration traits and Linux (Wayland/GNOME/X11) backends for Secopy"
+
+[dependencies]
+secopy-core.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ashpd.workspace = true
+ksni.workspace = true
+wl-clipboard-rs.workspace = true
+x11rb.workspace = true
+zbus.workspace = true
+
+[lints]
+workspace = true

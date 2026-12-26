@@ -1,0 +1,64 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/secopy-core",
+    "crates/secopy-storage",
+    "crates/secopy-platform",
+    "crates/secopy-ipc",
+    "crates/secopy-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.86"
+license = "GPL-3.0-or-later"
+authors = ["abusyafii"]
+repository = "https://github.com/abusyafii/CPMax"
+description = "Secopy — Modern, secure, keyboard-first clipboard manager written in Rust"
+
+[workspace.dependencies]
+anyhow = "1"
+blake3 = "1"
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4", features = ["derive"] }
+directories = "6"
+iced = { version = "0.13", default-features = false, features = ["tiny-skia", "tokio", "image", "svg", "advanced"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "signal"] }
+toml = "0.8"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+
+# Linux platform dependencies (pure Rust — no GTK/Qt/libdbus C headers required)
+ashpd = { version = "0.10", default-features = false, features = ["tokio"] }
+ksni = { version = "0.3", default-features = false, features = ["tokio"] }
+wl-clipboard-rs = "0.9"
+x11rb = { version = "0.13", features = ["xfixes"] }
+zbus = { version = "5", default-features = false, features = ["tokio"] }
+
+# Internal workspace crates
+secopy-core = { path = "crates/secopy-core" }
+secopy-storage = { path = "crates/secopy-storage" }
+secopy-platform = { path = "crates/secopy-platform" }
+secopy-ipc = { path = "crates/secopy-ipc" }
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"
+cast_possible_wrap = "allow"
+too_many_lines = "allow"
+struct_excessive_bools = "allow"

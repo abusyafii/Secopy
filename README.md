@@ -1,0 +1,65 @@
+# Secopy
+
+**Secopy** is a fast, lightweight, keyboard-first clipboard manager rewritten from scratch in **Rust** (inspired by CopyQ, architected for modern Linux Wayland & X11 desktops with cross-platform extensibility).
+
+## Architecture
+
+Secopy is organized as a modular Cargo workspace:
+
+- `crates/secopy-core`: Domain models (`ClipboardItem`, `Tab`, `MimePayload`), BLAKE3 content deduplication, per-MIME size guard (`ClipboardGuard`), search/filter engine, and TOML configuration.
+- `crates/secopy-storage`: Persistent SQLite database (`rusqlite` bundled, WAL mode) with content-addressed image blob storage and automatic eviction.
+- `crates/secopy-platform`: OS abstraction traits (`ClipboardBackend`, `TrayBackend`, `GlobalShortcutBackend`) with Linux implementations:
+  - Wayland Data-Control (`wl-clipboard-rs` — KDE, Sway, Hyprland, COSMIC)
+  - GNOME Shell D-Bus Extension (`zbus`, GNOME 45–50 — see `assets/gnome-extension/`)
+  - X11 / XWayland (`x11rb` + `XFixes`)
+  - System Tray via StatusNotifierItem (`ksni` over D-Bus)
+  - Global Shortcuts via XDG Desktop Portal (`ashpd`) and X11 `GrabKey`
+- `crates/secopy-ipc`: Single-instance Unix domain socket server & CLI control (`toggle`, `show`, `hide`, `pause`, `resume`, `quit`).
+- `crates/secopy-app`: Native Rust desktop GUI built with **Iced** (daemon mode, dark/light themes, tabs, live search, image thumbnails, inline text editing, keyboard shortcuts).
+
+## Quick Start
+
+```bash
+# Build workspace
+cargo build
+
+# Run Secopy (starts daemon + GUI + tray)
+cargo run -p secopy-app
+
+# Control running instance from another terminal
+cargo run -p secopy-app -- toggle
+cargo run -p secopy-app -- pause
+cargo run -p secopy-app -- resume
+cargo run -p secopy-app -- quit
+
+# Run tests & lints
+cargo test --workspace
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+## GNOME Wayland Clipboard Extension
+
+On GNOME Wayland (Shell 45–50), install the bundled extension so Secopy can monitor background clipboard changes natively via D-Bus:
+
+```bash
+mkdir -p ~/.local/share/gnome-shell/extensions/secopy-clipboard@abusyafii.github.io
+cp assets/gnome-extension/* ~/.local/share/gnome-shell/extensions/secopy-clipboard@abusyafii.github.io/
+gnome-extensions enable secopy-clipboard@abusyafii.github.io
+```
+
+## Keyboard Shortcuts (Inside Secopy)
+
+| Shortcut | Action |
+|---|---|
+| `↑` / `↓` | Select previous / next item |
+| `Enter` | Copy selected item to clipboard & hide window |
+| `Ctrl+1` .. `Ctrl+9` | Quick-copy item by position |
+| `Ctrl+F` | Focus search bar |
+| `F2` | Edit selected text item inline |
+| `Delete` | Delete selected item |
+| `Ctrl+↑` / `Ctrl+↓` | Reorder selected item |
+| `Esc` | Close editor / clear search / hide window to tray |
+
+## License
+
+GPL-3.0-or-later (see [LICENSE](LICENSE)). The original CopyQ C++ codebase is preserved in git history under tag `archive/copyq-cpp`.
