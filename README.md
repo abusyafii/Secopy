@@ -7,7 +7,8 @@
 Secopy is organized as a modular Cargo workspace:
 
 - `crates/secopy-core`: Domain models (`ClipboardItem`, `Tab`, `MimePayload`), BLAKE3 content deduplication, per-MIME size guard (`ClipboardGuard`), search/filter engine, and TOML configuration.
-- `crates/secopy-storage`: Persistent SQLite database (`rusqlite` bundled, WAL mode) with content-addressed image blob storage and automatic eviction.
+- `crates/secopy-crypto`: Envelope encryption (`AES-256-GCM` + `Argon2id` + `zeroize` RAM wiping), OS keyring integration (`keyring` via pure-Rust Secret Service/Keychain/Credential Manager), and sensitive secret heuristics (`SensitiveDetector`).
+- `crates/secopy-storage`: Persistent SQLite database (`rusqlite` bundled, WAL mode) with encrypted tabs, sensitive item TTL auto-expiration, content-addressed image blob storage, and automatic eviction.
 - `crates/secopy-platform`: OS abstraction traits (`ClipboardBackend`, `TrayBackend`, `GlobalShortcutBackend`) with Linux implementations:
   - Wayland Data-Control (`wl-clipboard-rs` — KDE, Sway, Hyprland, COSMIC)
   - GNOME Shell D-Bus Extension (`zbus`, GNOME 45–50 — see `assets/gnome-extension/`)
@@ -26,10 +27,15 @@ cargo build
 # Run Secopy (starts daemon + GUI + tray)
 cargo run -p secopy-app
 
-# Control running instance from another terminal
+# Control running instance & query history from terminal
 cargo run -p secopy-app -- toggle
-cargo run -p secopy-app -- pause
-cargo run -p secopy-app -- resume
+cargo run -p secopy-app -- list
+cargo run -p secopy-app -- read 0
+cargo run -p secopy-app -- add "hello secopy"
+cargo run -p secopy-app -- add --sensitive "ghp_secret_token"
+cargo run -p secopy-app -- copy --index 0
+cargo run -p secopy-app -- tab
+cargo run -p secopy-app -- lock
 cargo run -p secopy-app -- quit
 
 # Run tests & lints

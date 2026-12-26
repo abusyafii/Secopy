@@ -12,20 +12,23 @@ use rusqlite::{params, Connection, OptionalExtension};
 use secopy_core::{
     ClipboardContent, ClipboardItem, ContentKind, Tab, DEFAULT_TAB_NAME, MIME_TEXT_PLAIN,
 };
+use secopy_crypto::{EncryptedBlob, VaultEnvelope, VaultSession};
 use tracing::warn;
 
 use crate::blob::BlobStore;
 pub use crate::error::{Result, StorageError};
 
 const PREVIEW_MAX_CHARS: usize = 240;
+const ENCRYPTED_PLACEHOLDER: &str = "[Locked — unlock vault to view]";
 
 const SCHEMA_SQL: &str = r"
 CREATE TABLE IF NOT EXISTS tabs (
-    id         INTEGER PRIMARY KEY AUTOINCREMENT,
-    name       TEXT NOT NULL UNIQUE,
-    position   INTEGER NOT NULL,
-    max_items  INTEGER NOT NULL DEFAULT 500,
-    is_default INTEGER NOT NULL DEFAULT 0
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    name         TEXT NOT NULL UNIQUE,
+    position     INTEGER NOT NULL,
+    max_items    INTEGER NOT NULL DEFAULT 500,
+    is_default   INTEGER NOT NULL DEFAULT 0,
+    is_encrypted INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS items (
@@ -36,6 +39,9 @@ CREATE TABLE IF NOT EXISTS items (
     kind         TEXT NOT NULL,
     preview_text TEXT NOT NULL,
     byte_size    INTEGER NOT NULL,
+    is_sensitive INTEGER NOT NULL DEFAULT 0,
+    expires_at   TEXT,
+    is_encrypted INTEGER NOT NULL DEFAULT 0,
     created_at   TEXT NOT NULL,
     updated_at   TEXT NOT NULL
 );
@@ -45,19 +51,28 @@ CREATE TABLE IF NOT EXISTS item_formats (
     mime_type   TEXT NOT NULL,
     inline_data BLOB,
     blob_hash   TEXT,
+    enc_nonce   BLOB,
     PRIMARY KEY (item_id, mime_type)
+);
+
+CREATE TABLE IF NOT EXISTS vault_meta (
+    id            INTEGER PRIMARY KEY CHECK (id = 1),
+    envelope_json TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
 );
 
 CREATE INDEX IF NOT EXISTS idx_items_tab_pos ON items(tab_id, position);
 CREATE INDEX IF NOT EXISTS idx_items_tab_hash ON items(tab_id, content_hash);
+CREATE INDEX IF NOT EXISTS idx_items_expires ON items(expires_at);
 CREATE INDEX IF NOT EXISTS idx_formats_blob_hash ON item_formats(blob_hash);
 ";
 
-/// Thread-safe handle to Secopy's `SQLite` database and blob store.
+/// Thread-safe handle to Secopy's `SQLite` database, blob store, and in-memory unlocked vault session.
 #[derive(Clone)]
 pub struct Storage {
     conn: Arc<Mutex<Connection>>,
     blobs: BlobStore,
+    vault: Arc<Mutex<Option<VaultSession>>>,
 }
 
 impl Storage {
@@ -83,10 +98,12 @@ impl Storage {
              PRAGMA synchronous = NORMAL;",
         )?;
         conn.execute_batch(SCHEMA_SQL)?;
+        migrate_legacy_columns(&conn)?;
 
         let storage = Self {
             conn: Arc::new(Mutex::new(conn)),
             blobs,
+            vault: Arc::new(Mutex::new(None)),
         };
         storage.ensure_default_tab(default_max_items)?;
         Ok(storage)
@@ -96,22 +113,107 @@ impl Storage {
         self.conn.lock().map_err(|_| StorageError::LockPoisoned)
     }
 
+    fn current_vault_session(&self) -> Result<Option<VaultSession>> {
+        let guard = self.vault.lock().map_err(|_| StorageError::LockPoisoned)?;
+        Ok(guard.clone())
+    }
+
     fn ensure_default_tab(&self, default_max_items: usize) -> Result<()> {
         let conn = self.lock()?;
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM tabs", [], |row| row.get(0))?;
         if count == 0 {
             conn.execute(
-                "INSERT INTO tabs (name, position, max_items, is_default) VALUES (?1, 0, ?2, 1)",
+                "INSERT INTO tabs (name, position, max_items, is_default, is_encrypted) VALUES (?1, 0, ?2, 1, 0)",
                 params![DEFAULT_TAB_NAME, default_max_items as i64],
             )?;
         }
         Ok(())
     }
 
+    // -------------------------------------------------------------------------
+    // Vault / Envelope Encryption API
+    // -------------------------------------------------------------------------
+
+    pub fn has_vault(&self) -> Result<bool> {
+        let conn = self.lock()?;
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM vault_meta", [], |r| r.get(0))?;
+        Ok(count > 0)
+    }
+
+    #[must_use]
+    pub fn is_vault_unlocked(&self) -> bool {
+        self.vault.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    pub fn load_vault_envelope(&self) -> Result<Option<VaultEnvelope>> {
+        let conn = self.lock()?;
+        let json: Option<String> = conn
+            .query_row(
+                "SELECT envelope_json FROM vault_meta WHERE id = 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match json {
+            Some(raw) => Ok(Some(serde_json::from_str(&raw)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn save_vault_envelope(&self, envelope: &VaultEnvelope) -> Result<()> {
+        let conn = self.lock()?;
+        let json = serde_json::to_string(envelope)?;
+        let now = Utc::now().to_rfc3339();
+        conn.execute(
+            "INSERT INTO vault_meta (id, envelope_json, updated_at)
+             VALUES (1, ?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET envelope_json = excluded.envelope_json, updated_at = excluded.updated_at",
+            params![json, now],
+        )?;
+        Ok(())
+    }
+
+    pub fn initialize_vault(&self, passphrase: &str) -> Result<()> {
+        let (envelope, session) = VaultSession::initialize(passphrase)?;
+        self.save_vault_envelope(&envelope)?;
+        let mut guard = self.vault.lock().map_err(|_| StorageError::LockPoisoned)?;
+        *guard = Some(session);
+        Ok(())
+    }
+
+    pub fn unlock_vault(&self, passphrase: &str) -> Result<()> {
+        let envelope = self
+            .load_vault_envelope()?
+            .ok_or(StorageError::VaultNotInitialized)?;
+        let session = VaultSession::unlock(&envelope, passphrase)?;
+        let mut guard = self.vault.lock().map_err(|_| StorageError::LockPoisoned)?;
+        *guard = Some(session);
+        Ok(())
+    }
+
+    /// Locks the vault and drops the in-memory `VaultSession` (automatically zeroizing the DEK).
+    pub fn lock_vault(&self) {
+        if let Ok(mut guard) = self.vault.lock() {
+            *guard = None;
+        }
+    }
+
+    pub fn change_vault_passphrase(&self, new_passphrase: &str) -> Result<()> {
+        let session = self
+            .current_vault_session()?
+            .ok_or(StorageError::VaultLocked)?;
+        let new_envelope = session.rewrap(new_passphrase)?;
+        self.save_vault_envelope(&new_envelope)
+    }
+
+    // -------------------------------------------------------------------------
+    // Tabs API
+    // -------------------------------------------------------------------------
+
     pub fn list_tabs(&self) -> Result<Vec<Tab>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT id, name, position, max_items, is_default
+            "SELECT id, name, position, max_items, is_default, is_encrypted
              FROM tabs
              ORDER BY position ASC, id ASC",
         )?;
@@ -123,6 +225,7 @@ impl Storage {
                     position: row.get(2)?,
                     max_items: row.get::<_, i64>(3)? as usize,
                     is_default: row.get::<_, i64>(4)? != 0,
+                    is_encrypted: row.get::<_, i64>(5)? != 0,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -138,13 +241,33 @@ impl Storage {
             .ok_or(StorageError::TabNotFound(0))
     }
 
+    pub fn find_tab_by_name(&self, name: &str) -> Result<Option<Tab>> {
+        let tabs = self.list_tabs()?;
+        Ok(tabs
+            .into_iter()
+            .find(|t| t.name.eq_ignore_ascii_case(name.trim())))
+    }
+
     pub fn create_tab(&self, name: &str, max_items: usize) -> Result<Tab> {
+        self.create_tab_with_options(name, max_items, false)
+    }
+
+    pub fn create_tab_with_options(
+        &self,
+        name: &str,
+        max_items: usize,
+        is_encrypted: bool,
+    ) -> Result<Tab> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
             return Err(StorageError::InvalidTabName(
                 "tab name cannot be empty".to_string(),
             ));
         }
+        if is_encrypted && !self.is_vault_unlocked() {
+            return Err(StorageError::VaultLocked);
+        }
+
         let conn = self.lock()?;
         let exists: bool = conn
             .query_row(
@@ -164,8 +287,9 @@ impl Storage {
             |r| r.get(0),
         )?;
         conn.execute(
-            "INSERT INTO tabs (name, position, max_items, is_default) VALUES (?1, ?2, ?3, 0)",
-            params![trimmed, next_pos, max_items as i64],
+            "INSERT INTO tabs (name, position, max_items, is_default, is_encrypted)
+             VALUES (?1, ?2, ?3, 0, ?4)",
+            params![trimmed, next_pos, max_items as i64, i64::from(is_encrypted)],
         )?;
         let id = conn.last_insert_rowid();
         Ok(Tab {
@@ -174,6 +298,7 @@ impl Storage {
             position: next_pos,
             max_items,
             is_default: false,
+            is_encrypted,
         })
     }
 
@@ -216,29 +341,53 @@ impl Storage {
         Ok(())
     }
 
-    /// Inserts a clipboard payload at the top of `tab_id`.
-    /// If an item with the same BLAKE3 content hash already exists in `tab_id`,
-    /// bumps it to the top and refreshes `updated_at`.
+    // -------------------------------------------------------------------------
+    // Items API
+    // -------------------------------------------------------------------------
+
     pub fn insert_or_bump(&self, tab_id: i64, content: &ClipboardContent) -> Result<ClipboardItem> {
+        self.insert_or_bump_with_options(tab_id, content, false, None)
+    }
+
+    /// Inserts a clipboard payload at the top of `tab_id` (encrypting at rest if the tab is encrypted).
+    /// If an item with the same BLAKE3 content hash already exists in `tab_id`, bumps it to the top.
+    pub fn insert_or_bump_with_options(
+        &self,
+        tab_id: i64,
+        content: &ClipboardContent,
+        is_sensitive: bool,
+        expires_at: Option<DateTime<Utc>>,
+    ) -> Result<ClipboardItem> {
         let now = Utc::now();
         let now_str = now.to_rfc3339();
+        let expires_str = expires_at.map(|dt| dt.to_rfc3339());
         let content_hash = content.compute_hash();
         let kind = content.content_kind();
-        let preview_text = content.preview_text(PREVIEW_MAX_CHARS);
         let byte_size = content.total_bytes();
+        let vault_session = self.current_vault_session()?;
 
         let item_id = {
             let mut conn = self.lock()?;
             let tx = conn.transaction()?;
 
-            let max_items: i64 = tx
+            let (max_items, tab_encrypted): (i64, bool) = tx
                 .query_row(
-                    "SELECT max_items FROM tabs WHERE id = ?1",
+                    "SELECT max_items, is_encrypted FROM tabs WHERE id = ?1",
                     params![tab_id],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
                 )
                 .optional()?
                 .ok_or(StorageError::TabNotFound(tab_id))?;
+
+            if tab_encrypted && vault_session.is_none() {
+                return Err(StorageError::VaultLocked);
+            }
+
+            let preview_text = if tab_encrypted {
+                ENCRYPTED_PLACEHOLDER.to_string()
+            } else {
+                content.preview_text(PREVIEW_MAX_CHARS)
+            };
 
             let top_pos: i64 = tx.query_row(
                 "SELECT COALESCE(MIN(position), 0) - 1 FROM items WHERE tab_id = ?1",
@@ -256,14 +405,18 @@ impl Storage {
 
             let id = if let Some(id) = existing_id {
                 tx.execute(
-                    "UPDATE items SET position = ?1, updated_at = ?2 WHERE id = ?3",
-                    params![top_pos, now_str, id],
+                    "UPDATE items
+                     SET position = ?1, updated_at = ?2, is_sensitive = ?3, expires_at = ?4
+                     WHERE id = ?5",
+                    params![top_pos, now_str, i64::from(is_sensitive), expires_str, id],
                 )?;
                 id
             } else {
                 tx.execute(
-                    "INSERT INTO items (tab_id, position, content_hash, kind, preview_text, byte_size, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    "INSERT INTO items
+                        (tab_id, position, content_hash, kind, preview_text, byte_size,
+                         is_sensitive, expires_at, is_encrypted, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
                     params![
                         tab_id,
                         top_pos,
@@ -271,6 +424,9 @@ impl Storage {
                         kind.as_str(),
                         preview_text,
                         byte_size as i64,
+                        i64::from(is_sensitive),
+                        expires_str,
+                        i64::from(tab_encrypted),
                         now_str,
                         now_str,
                     ],
@@ -278,18 +434,27 @@ impl Storage {
                 let new_id = tx.last_insert_rowid();
 
                 for (mime, bytes) in &content.formats {
-                    if BlobStore::should_externalize(mime, bytes) {
-                        let blob_hash = self.blobs.put(bytes)?;
+                    let (payload_bytes, enc_nonce): (Vec<u8>, Option<Vec<u8>>) =
+                        if let (true, Some(session)) = (tab_encrypted, &vault_session) {
+                            let aad = format_aad(new_id, mime);
+                            let encrypted = session.encrypt(bytes, aad.as_bytes())?;
+                            (encrypted.ciphertext, Some(encrypted.nonce.to_vec()))
+                        } else {
+                            (bytes.clone(), None)
+                        };
+
+                    if BlobStore::should_externalize(mime, &payload_bytes) {
+                        let blob_hash = self.blobs.put(&payload_bytes)?;
                         tx.execute(
-                            "INSERT INTO item_formats (item_id, mime_type, inline_data, blob_hash)
-                             VALUES (?1, ?2, NULL, ?3)",
-                            params![new_id, mime, blob_hash],
+                            "INSERT INTO item_formats (item_id, mime_type, inline_data, blob_hash, enc_nonce)
+                             VALUES (?1, ?2, NULL, ?3, ?4)",
+                            params![new_id, mime, blob_hash, enc_nonce],
                         )?;
                     } else {
                         tx.execute(
-                            "INSERT INTO item_formats (item_id, mime_type, inline_data, blob_hash)
-                             VALUES (?1, ?2, ?3, NULL)",
-                            params![new_id, mime, bytes],
+                            "INSERT INTO item_formats (item_id, mime_type, inline_data, blob_hash, enc_nonce)
+                             VALUES (?1, ?2, ?3, NULL, ?4)",
+                            params![new_id, mime, payload_bytes, enc_nonce],
                         )?;
                     }
                 }
@@ -319,126 +484,116 @@ impl Storage {
     }
 
     pub fn list_items(&self, tab_id: i64, limit: usize) -> Result<Vec<ClipboardItem>> {
+        let now_str = Utc::now().to_rfc3339();
+        let vault_session = self.current_vault_session()?;
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT id, tab_id, position, content_hash, kind, preview_text, byte_size, created_at, updated_at
+            "SELECT id, tab_id, position, content_hash, kind, preview_text, byte_size,
+                    is_sensitive, expires_at, is_encrypted, created_at, updated_at
              FROM items
-             WHERE tab_id = ?1
+             WHERE tab_id = ?1 AND (expires_at IS NULL OR expires_at > ?2)
              ORDER BY position ASC, id DESC
-             LIMIT ?2",
+             LIMIT ?3",
         )?;
 
         let rows = stmt
-            .query_map(params![tab_id, limit as i64], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, String>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, String>(5)?,
-                    row.get::<_, i64>(6)?,
-                    row.get::<_, String>(7)?,
-                    row.get::<_, String>(8)?,
-                ))
+            .query_map(params![tab_id, now_str, limit as i64], |row| {
+                Ok(RawItemRow {
+                    id: row.get(0)?,
+                    tab_id: row.get(1)?,
+                    position: row.get(2)?,
+                    content_hash: row.get(3)?,
+                    kind_str: row.get(4)?,
+                    preview_text: row.get(5)?,
+                    byte_size: row.get(6)?,
+                    is_sensitive: row.get::<_, i64>(7)? != 0,
+                    expires_at: row.get(8)?,
+                    is_encrypted: row.get::<_, i64>(9)? != 0,
+                    created_at: row.get(10)?,
+                    updated_at: row.get(11)?,
+                })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         let mut items = Vec::with_capacity(rows.len());
-        for (
-            id,
-            tab_id,
-            position,
-            content_hash,
-            kind_str,
-            preview_text,
-            byte_size,
-            created_str,
-            updated_str,
-        ) in rows
-        {
-            let formats = self.load_formats(&conn, id)?;
-            items.push(ClipboardItem {
-                id,
-                tab_id,
-                position,
-                content_hash,
-                kind: ContentKind::from_db_str(&kind_str),
-                preview_text,
-                byte_size: byte_size as usize,
-                formats,
-                created_at: parse_timestamp(&created_str),
-                updated_at: parse_timestamp(&updated_str),
-            });
+        for row in rows {
+            items.push(self.hydrate_item(&conn, row, vault_session.as_ref())?);
         }
         Ok(items)
     }
 
     pub fn get_item(&self, item_id: i64) -> Result<Option<ClipboardItem>> {
+        let vault_session = self.current_vault_session()?;
         let conn = self.lock()?;
         let row = conn
             .query_row(
-                "SELECT id, tab_id, position, content_hash, kind, preview_text, byte_size, created_at, updated_at
+                "SELECT id, tab_id, position, content_hash, kind, preview_text, byte_size,
+                        is_sensitive, expires_at, is_encrypted, created_at, updated_at
                  FROM items
                  WHERE id = ?1",
                 params![item_id],
                 |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, i64>(6)?,
-                        row.get::<_, String>(7)?,
-                        row.get::<_, String>(8)?,
-                    ))
+                    Ok(RawItemRow {
+                        id: row.get(0)?,
+                        tab_id: row.get(1)?,
+                        position: row.get(2)?,
+                        content_hash: row.get(3)?,
+                        kind_str: row.get(4)?,
+                        preview_text: row.get(5)?,
+                        byte_size: row.get(6)?,
+                        is_sensitive: row.get::<_, i64>(7)? != 0,
+                        expires_at: row.get(8)?,
+                        is_encrypted: row.get::<_, i64>(9)? != 0,
+                        created_at: row.get(10)?,
+                        updated_at: row.get(11)?,
+                    })
                 },
             )
             .optional()?;
 
-        let Some((
-            id,
-            tab_id,
-            position,
-            content_hash,
-            kind_str,
-            preview_text,
-            byte_size,
-            created_str,
-            updated_str,
-        )) = row
-        else {
-            return Ok(None);
-        };
+        match row {
+            Some(r) => Ok(Some(self.hydrate_item(&conn, r, vault_session.as_ref())?)),
+            None => Ok(None),
+        }
+    }
 
-        let formats = self.load_formats(&conn, id)?;
-        Ok(Some(ClipboardItem {
-            id,
-            tab_id,
-            position,
-            content_hash,
-            kind: ContentKind::from_db_str(&kind_str),
-            preview_text,
-            byte_size: byte_size as usize,
-            formats,
-            created_at: parse_timestamp(&created_str),
-            updated_at: parse_timestamp(&updated_str),
-        }))
+    pub fn get_item_by_index(&self, tab_id: i64, index: usize) -> Result<Option<ClipboardItem>> {
+        let items = self.list_items(tab_id, index + 1)?;
+        Ok(items.into_iter().nth(index))
     }
 
     pub fn update_item_text(&self, item_id: i64, new_text: &str) -> Result<ClipboardItem> {
         let updated_content = ClipboardContent::from_text(new_text);
         let content_hash = updated_content.compute_hash();
-        let preview = updated_content.preview_text(PREVIEW_MAX_CHARS);
         let byte_size = updated_content.total_bytes();
         let now_str = Utc::now().to_rfc3339();
+        let vault_session = self.current_vault_session()?;
 
         {
             let mut conn = self.lock()?;
             let tx = conn.transaction()?;
-            let affected = tx.execute(
+
+            let is_encrypted: Option<bool> = tx
+                .query_row(
+                    "SELECT is_encrypted FROM items WHERE id = ?1",
+                    params![item_id],
+                    |r| Ok(r.get::<_, i64>(0)? != 0),
+                )
+                .optional()?;
+            let Some(is_encrypted) = is_encrypted else {
+                return Err(StorageError::ItemNotFound(item_id));
+            };
+            if is_encrypted && vault_session.is_none() {
+                return Err(StorageError::VaultLocked);
+            }
+
+            let preview = if is_encrypted {
+                ENCRYPTED_PLACEHOLDER.to_string()
+            } else {
+                updated_content.preview_text(PREVIEW_MAX_CHARS)
+            };
+
+            tx.execute(
                 "UPDATE items
                  SET content_hash = ?1, kind = ?2, preview_text = ?3, byte_size = ?4, updated_at = ?5
                  WHERE id = ?6",
@@ -451,27 +606,32 @@ impl Storage {
                     item_id,
                 ],
             )?;
-            if affected == 0 {
-                return Err(StorageError::ItemNotFound(item_id));
-            }
             tx.execute(
                 "DELETE FROM item_formats WHERE item_id = ?1",
                 params![item_id],
             )?;
 
-            let bytes = new_text.as_bytes();
-            if BlobStore::should_externalize(MIME_TEXT_PLAIN, bytes) {
-                let hash = self.blobs.put(bytes)?;
+            let (payload_bytes, enc_nonce): (Vec<u8>, Option<Vec<u8>>) =
+                if let (true, Some(session)) = (is_encrypted, &vault_session) {
+                    let aad = format_aad(item_id, MIME_TEXT_PLAIN);
+                    let enc = session.encrypt(new_text.as_bytes(), aad.as_bytes())?;
+                    (enc.ciphertext, Some(enc.nonce.to_vec()))
+                } else {
+                    (new_text.as_bytes().to_vec(), None)
+                };
+
+            if BlobStore::should_externalize(MIME_TEXT_PLAIN, &payload_bytes) {
+                let hash = self.blobs.put(&payload_bytes)?;
                 tx.execute(
-                    "INSERT INTO item_formats (item_id, mime_type, inline_data, blob_hash)
-                     VALUES (?1, ?2, NULL, ?3)",
-                    params![item_id, MIME_TEXT_PLAIN, hash],
+                    "INSERT INTO item_formats (item_id, mime_type, inline_data, blob_hash, enc_nonce)
+                     VALUES (?1, ?2, NULL, ?3, ?4)",
+                    params![item_id, MIME_TEXT_PLAIN, hash, enc_nonce],
                 )?;
             } else {
                 tx.execute(
-                    "INSERT INTO item_formats (item_id, mime_type, inline_data, blob_hash)
-                     VALUES (?1, ?2, ?3, NULL)",
-                    params![item_id, MIME_TEXT_PLAIN, bytes],
+                    "INSERT INTO item_formats (item_id, mime_type, inline_data, blob_hash, enc_nonce)
+                     VALUES (?1, ?2, ?3, NULL, ?4)",
+                    params![item_id, MIME_TEXT_PLAIN, payload_bytes, enc_nonce],
                 )?;
             }
             tx.commit()?;
@@ -498,6 +658,22 @@ impl Storage {
         }
         let _ = self.prune_unreferenced_blobs();
         Ok(())
+    }
+
+    /// Permanently removes all items whose `expires_at` timestamp has passed and prunes orphan blobs.
+    pub fn purge_expired_items(&self) -> Result<usize> {
+        let deleted = {
+            let conn = self.lock()?;
+            let now_str = Utc::now().to_rfc3339();
+            conn.execute(
+                "DELETE FROM items WHERE expires_at IS NOT NULL AND expires_at <= ?1",
+                params![now_str],
+            )?
+        };
+        if deleted > 0 {
+            let _ = self.prune_unreferenced_blobs();
+        }
+        Ok(deleted)
     }
 
     /// Moves an item up (`delta < 0`) or down (`delta > 0`) by swapping positions with its neighbor.
@@ -557,36 +733,47 @@ impl Storage {
         Ok(true)
     }
 
+    /// Moves an item to another tab, re-encrypting or decrypting payloads if tab encryption differs.
     pub fn move_item_to_tab(&self, item_id: i64, target_tab_id: i64) -> Result<()> {
-        let mut conn = self.lock()?;
-        let tx = conn.transaction()?;
+        let item = self
+            .get_item(item_id)?
+            .ok_or(StorageError::ItemNotFound(item_id))?;
 
-        let exists: bool = tx
-            .query_row(
-                "SELECT 1 FROM tabs WHERE id = ?1",
+        let target_tab = self
+            .list_tabs()?
+            .into_iter()
+            .find(|t| t.id == target_tab_id)
+            .ok_or(StorageError::TabNotFound(target_tab_id))?;
+
+        if (item.is_encrypted || target_tab.is_encrypted) && !self.is_vault_unlocked() {
+            return Err(StorageError::VaultLocked);
+        }
+
+        if item.is_encrypted == target_tab.is_encrypted {
+            let mut conn = self.lock()?;
+            let tx = conn.transaction()?;
+            let top_pos: i64 = tx.query_row(
+                "SELECT COALESCE(MIN(position), 0) - 1 FROM items WHERE tab_id = ?1",
                 params![target_tab_id],
-                |_| Ok(true),
-            )
-            .optional()?
-            .unwrap_or(false);
-        if !exists {
-            return Err(StorageError::TabNotFound(target_tab_id));
+                |r| r.get(0),
+            )?;
+            tx.execute(
+                "UPDATE items SET tab_id = ?1, position = ?2, updated_at = ?3 WHERE id = ?4",
+                params![target_tab_id, top_pos, Utc::now().to_rfc3339(), item_id],
+            )?;
+            tx.commit()?;
+            return Ok(());
         }
 
-        let top_pos: i64 = tx.query_row(
-            "SELECT COALESCE(MIN(position), 0) - 1 FROM items WHERE tab_id = ?1",
-            params![target_tab_id],
-            |r| r.get(0),
+        // Cross encryption boundary: re-insert into target tab with proper encryption state, then remove old.
+        let content = item.as_content();
+        self.insert_or_bump_with_options(
+            target_tab_id,
+            &content,
+            item.is_sensitive,
+            item.expires_at,
         )?;
-
-        let affected = tx.execute(
-            "UPDATE items SET tab_id = ?1, position = ?2, updated_at = ?3 WHERE id = ?4",
-            params![target_tab_id, top_pos, Utc::now().to_rfc3339(), item_id],
-        )?;
-        if affected == 0 {
-            return Err(StorageError::ItemNotFound(item_id));
-        }
-        tx.commit()?;
+        self.delete_item(item_id)?;
         Ok(())
     }
 
@@ -604,9 +791,63 @@ impl Storage {
         self.blobs.prune(&referenced)
     }
 
-    fn load_formats(&self, conn: &Connection, item_id: i64) -> Result<BTreeMap<String, Vec<u8>>> {
+    fn hydrate_item(
+        &self,
+        conn: &Connection,
+        row: RawItemRow,
+        vault_session: Option<&VaultSession>,
+    ) -> Result<ClipboardItem> {
+        if row.is_encrypted && vault_session.is_none() {
+            return Ok(ClipboardItem {
+                id: row.id,
+                tab_id: row.tab_id,
+                position: row.position,
+                content_hash: row.content_hash,
+                kind: ContentKind::from_db_str(&row.kind_str),
+                preview_text: ENCRYPTED_PLACEHOLDER.to_string(),
+                byte_size: row.byte_size as usize,
+                formats: BTreeMap::new(),
+                is_sensitive: row.is_sensitive,
+                expires_at: row.expires_at.as_deref().map(parse_timestamp),
+                is_encrypted: true,
+                created_at: parse_timestamp(&row.created_at),
+                updated_at: parse_timestamp(&row.updated_at),
+            });
+        }
+
+        let formats = self.load_formats(conn, row.id, row.is_encrypted, vault_session)?;
+        let preview_text = if row.is_encrypted {
+            ClipboardContent::new(formats.clone()).preview_text(PREVIEW_MAX_CHARS)
+        } else {
+            row.preview_text
+        };
+
+        Ok(ClipboardItem {
+            id: row.id,
+            tab_id: row.tab_id,
+            position: row.position,
+            content_hash: row.content_hash,
+            kind: ContentKind::from_db_str(&row.kind_str),
+            preview_text,
+            byte_size: row.byte_size as usize,
+            formats,
+            is_sensitive: row.is_sensitive,
+            expires_at: row.expires_at.as_deref().map(parse_timestamp),
+            is_encrypted: row.is_encrypted,
+            created_at: parse_timestamp(&row.created_at),
+            updated_at: parse_timestamp(&row.updated_at),
+        })
+    }
+
+    fn load_formats(
+        &self,
+        conn: &Connection,
+        item_id: i64,
+        is_encrypted: bool,
+        vault_session: Option<&VaultSession>,
+    ) -> Result<BTreeMap<String, Vec<u8>>> {
         let mut stmt = conn.prepare(
-            "SELECT mime_type, inline_data, blob_hash
+            "SELECT mime_type, inline_data, blob_hash, enc_nonce
              FROM item_formats
              WHERE item_id = ?1",
         )?;
@@ -616,27 +857,106 @@ impl Storage {
                     r.get::<_, String>(0)?,
                     r.get::<_, Option<Vec<u8>>>(1)?,
                     r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<Vec<u8>>>(3)?,
                 ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
         let mut formats = BTreeMap::new();
-        for (mime, inline_data, blob_hash) in rows {
-            if let Some(bytes) = inline_data {
-                formats.insert(mime, bytes);
+        for (mime, inline_data, blob_hash, enc_nonce) in rows {
+            let raw_bytes = if let Some(bytes) = inline_data {
+                Some(bytes)
             } else if let Some(hash) = blob_hash {
                 match self.blobs.get(&hash) {
-                    Ok(bytes) => {
-                        formats.insert(mime, bytes);
-                    }
+                    Ok(bytes) => Some(bytes),
                     Err(err) => {
                         warn!(%hash, %mime, error = %err, "missing blob for clipboard item");
+                        None
                     }
                 }
+            } else {
+                None
+            };
+
+            let Some(bytes) = raw_bytes else {
+                continue;
+            };
+
+            if is_encrypted {
+                if let (Some(session), Some(nonce_vec)) = (vault_session, enc_nonce) {
+                    if let Ok(nonce) = <[u8; 12]>::try_from(nonce_vec.as_slice()) {
+                        let blob = EncryptedBlob {
+                            nonce,
+                            ciphertext: bytes,
+                        };
+                        let aad = format_aad(item_id, &mime);
+                        match session.decrypt(&blob, aad.as_bytes()) {
+                            Ok(plain) => {
+                                formats.insert(mime, plain);
+                            }
+                            Err(err) => {
+                                warn!(item_id, %mime, error = %err, "failed to decrypt clipboard format");
+                            }
+                        }
+                    }
+                }
+            } else {
+                formats.insert(mime, bytes);
             }
         }
         Ok(formats)
     }
+}
+
+struct RawItemRow {
+    id: i64,
+    tab_id: i64,
+    position: i64,
+    content_hash: String,
+    kind_str: String,
+    preview_text: String,
+    byte_size: i64,
+    is_sensitive: bool,
+    expires_at: Option<String>,
+    is_encrypted: bool,
+    created_at: String,
+    updated_at: String,
+}
+
+fn format_aad(item_id: i64, mime: &str) -> String {
+    format!("item:{item_id}|mime:{mime}")
+}
+
+fn migrate_legacy_columns(conn: &Connection) -> Result<()> {
+    add_column_if_missing(conn, "tabs", "is_encrypted", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column_if_missing(conn, "items", "is_sensitive", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column_if_missing(conn, "items", "expires_at", "TEXT")?;
+    add_column_if_missing(conn, "items", "is_encrypted", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column_if_missing(conn, "item_formats", "enc_nonce", "BLOB")?;
+    Ok(())
+}
+
+fn add_column_if_missing(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<()> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut exists = false;
+    for row in stmt.query_map([], |r| r.get::<_, String>(1))? {
+        if row? == column {
+            exists = true;
+            break;
+        }
+    }
+    if !exists {
+        conn.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+            [],
+        )?;
+    }
+    Ok(())
 }
 
 fn parse_timestamp(raw: &str) -> DateTime<Utc> {
@@ -645,6 +965,7 @@ fn parse_timestamp(raw: &str) -> DateTime<Utc> {
 
 #[cfg(test)]
 mod tests {
+    use chrono::Duration;
     use tempfile::tempdir;
 
     use super::*;
@@ -665,7 +986,6 @@ mod tests {
             .insert_or_bump(tab.id, &ClipboardContent::from_text("third"))
             .unwrap();
 
-        // Re-inserting "first" bumps it to top instead of creating a duplicate.
         let a_bumped = store
             .insert_or_bump(tab.id, &ClipboardContent::from_text("first"))
             .unwrap();
@@ -677,7 +997,6 @@ mod tests {
         assert_eq!(items[1].primary_text().as_deref(), Some("third"));
         assert_eq!(items[2].primary_text().as_deref(), Some("second"));
 
-        // Inserting a 4th item evicts the oldest ("second") because max_items = 3.
         store
             .insert_or_bump(tab.id, &ClipboardContent::from_text("fourth"))
             .unwrap();
@@ -703,11 +1022,9 @@ mod tests {
             Some(png_bytes.as_slice())
         );
 
-        // Blob file exists on disk.
         let blobs_before = std::fs::read_dir(dir.path()).unwrap().count();
         assert_eq!(blobs_before, 1);
 
-        // Deleting item prunes its blob file.
         store.delete_item(item.id).unwrap();
         let blobs_after = std::fs::read_dir(dir.path()).unwrap().count();
         assert_eq!(blobs_after, 0);
@@ -729,27 +1046,123 @@ mod tests {
             .insert_or_bump(default_tab.id, &ClipboardContent::from_text("two"))
             .unwrap();
 
-        // item2 is at top; move item2 down.
         assert!(store.move_item_order(item2.id, 1).unwrap());
         let list = store.list_items(default_tab.id, 10).unwrap();
         assert_eq!(list[0].id, item1.id);
         assert_eq!(list[1].id, item2.id);
 
-        // Edit item1 text.
         let edited = store.update_item_text(item1.id, "one edited").unwrap();
         assert_eq!(edited.primary_text().as_deref(), Some("one edited"));
 
-        // Move item1 to Work tab.
         store.move_item_to_tab(item1.id, work.id).unwrap();
         assert_eq!(store.list_items(work.id, 10).unwrap().len(), 1);
         assert_eq!(store.list_items(default_tab.id, 10).unwrap().len(), 1);
 
-        // Cannot delete default tab, can delete Work tab.
         assert!(matches!(
             store.delete_tab(default_tab.id),
             Err(StorageError::CannotDeleteDefaultTab)
         ));
         store.delete_tab(work.id).unwrap();
         assert_eq!(store.list_tabs().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn encrypted_tab_protects_data_at_rest_and_unlocks_cleanly() {
+        let dir = tempdir().unwrap();
+        let store = Storage::open_in_memory(dir.path(), 50).unwrap();
+
+        // Cannot create encrypted tab while vault is locked.
+        assert!(matches!(
+            store.create_tab_with_options("Vault", 50, true),
+            Err(StorageError::VaultLocked)
+        ));
+
+        // Initialize vault with light test params directly via VaultSession.
+        let (env, session) =
+            VaultSession::initialize_with_params("my-master-key", 8 * 1024, 1, 1).unwrap();
+        store.save_vault_envelope(&env).unwrap();
+        {
+            let mut g = store.vault.lock().unwrap();
+            *g = Some(session);
+        }
+
+        let vault_tab = store.create_tab_with_options("Vault", 50, true).unwrap();
+        assert!(vault_tab.is_encrypted);
+
+        let secret = "super-secret-database-password";
+        let inserted = store
+            .insert_or_bump(vault_tab.id, &ClipboardContent::from_text(secret))
+            .unwrap();
+        assert_eq!(inserted.primary_text().as_deref(), Some(secret));
+
+        // Verify raw SQLite row does NOT contain plaintext.
+        {
+            let conn = store.lock().unwrap();
+            let raw_preview: String = conn
+                .query_row(
+                    "SELECT preview_text FROM items WHERE id = ?1",
+                    params![inserted.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(raw_preview, ENCRYPTED_PLACEHOLDER);
+
+            let raw_inline: Vec<u8> = conn
+                .query_row(
+                    "SELECT inline_data FROM item_formats WHERE item_id = ?1",
+                    params![inserted.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_ne!(raw_inline, secret.as_bytes());
+        }
+
+        // Lock vault -> item is masked and formats are empty.
+        store.lock_vault();
+        assert!(!store.is_vault_unlocked());
+        let locked_items = store.list_items(vault_tab.id, 10).unwrap();
+        assert_eq!(locked_items[0].preview_text, ENCRYPTED_PLACEHOLDER);
+        assert!(locked_items[0].formats.is_empty());
+
+        // Unlock vault -> plaintext returns cleanly.
+        store.unlock_vault("my-master-key").unwrap();
+        let unlocked_items = store.list_items(vault_tab.id, 10).unwrap();
+        assert_eq!(unlocked_items[0].primary_text().as_deref(), Some(secret));
+    }
+
+    #[test]
+    fn sensitive_items_expire_and_purge() {
+        let dir = tempdir().unwrap();
+        let store = Storage::open_in_memory(dir.path(), 50).unwrap();
+        let tab = store.default_tab().unwrap();
+
+        let past = Utc::now() - Duration::seconds(5);
+        let future = Utc::now() + Duration::seconds(120);
+
+        store
+            .insert_or_bump_with_options(
+                tab.id,
+                &ClipboardContent::from_text("expired-otp"),
+                true,
+                Some(past),
+            )
+            .unwrap();
+        store
+            .insert_or_bump_with_options(
+                tab.id,
+                &ClipboardContent::from_text("valid-secret"),
+                true,
+                Some(future),
+            )
+            .unwrap();
+
+        // list_items immediately hides expired items.
+        let visible = store.list_items(tab.id, 10).unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].primary_text().as_deref(), Some("valid-secret"));
+
+        // purge_expired_items physically deletes the expired row.
+        assert_eq!(store.purge_expired_items().unwrap(), 1);
+        assert_eq!(store.purge_expired_items().unwrap(), 0);
     }
 }

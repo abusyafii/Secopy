@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
 
 #[derive(Debug, Error)]
 pub enum IpcError {
@@ -24,8 +24,8 @@ pub enum IpcError {
 pub type Result<T> = std::result::Result<T, IpcError>;
 
 /// Commands exchanged between CLI invocations and the running Secopy daemon.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
 pub enum IpcCommand {
     Ping,
     Toggle,
@@ -34,13 +34,43 @@ pub enum IpcCommand {
     Pause,
     Resume,
     Quit,
+    LockVault,
+    /// Read item text at `index` (0 = most recent) in optional `tab` (default tab if `None`).
+    Read {
+        index: usize,
+        tab: Option<String>,
+    },
+    /// Add text to optional `tab`, optionally marked as sensitive with TTL.
+    Add {
+        text: String,
+        tab: Option<String>,
+        sensitive: bool,
+    },
+    /// Copy item at `index` (or literal `text`) to the OS clipboard.
+    Copy {
+        index: Option<usize>,
+        text: Option<String>,
+        tab: Option<String>,
+    },
+    /// List recent items in optional `tab`.
+    List {
+        tab: Option<String>,
+        limit: usize,
+    },
+    /// List all tabs, or create/switch to a named tab.
+    Tab {
+        name: Option<String>,
+        encrypted: bool,
+    },
 }
 
-/// Response returned by the Secopy daemon to an IPC client.
+/// Structured response returned by the Secopy daemon to an IPC client.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IpcResponse {
     pub ok: bool,
     pub message: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<String>,
 }
 
 impl IpcResponse {
@@ -49,8 +79,34 @@ impl IpcResponse {
         Self {
             ok: true,
             message: message.into(),
+            data: None,
         }
     }
+
+    #[must_use]
+    pub fn ok_data(data: impl Into<String>) -> Self {
+        Self {
+            ok: true,
+            message: "ok".to_string(),
+            data: Some(data.into()),
+        }
+    }
+
+    #[must_use]
+    pub fn err(message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            message: message.into(),
+            data: None,
+        }
+    }
+}
+
+/// Incoming IPC request paired with a one-shot reply channel.
+#[derive(Debug)]
+pub struct IpcRequest {
+    pub command: IpcCommand,
+    pub reply: oneshot::Sender<IpcResponse>,
 }
 
 /// Guard that removes the Unix socket file when the daemon shuts down.
@@ -83,7 +139,7 @@ pub async fn try_send_command(
 /// Binds the IPC listener for the primary Secopy daemon, removing any stale socket first.
 pub async fn start_server(
     socket_path: PathBuf,
-) -> Result<(IpcServerGuard, mpsc::UnboundedReceiver<IpcCommand>)> {
+) -> Result<(IpcServerGuard, mpsc::UnboundedReceiver<IpcRequest>)> {
     #[cfg(unix)]
     {
         unix_impl::start_server(socket_path).await
@@ -98,13 +154,14 @@ pub async fn start_server(
 #[cfg(unix)]
 mod unix_impl {
     use std::path::{Path, PathBuf};
+    use std::time::Duration;
 
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::{UnixListener, UnixStream};
-    use tokio::sync::mpsc;
+    use tokio::sync::{mpsc, oneshot};
     use tracing::warn;
 
-    use crate::{IpcCommand, IpcError, IpcResponse, IpcServerGuard, Result};
+    use crate::{IpcCommand, IpcError, IpcRequest, IpcResponse, IpcServerGuard, Result};
 
     pub async fn try_send_command(
         socket_path: &Path,
@@ -135,7 +192,7 @@ mod unix_impl {
 
     pub async fn start_server(
         socket_path: PathBuf,
-    ) -> Result<(IpcServerGuard, mpsc::UnboundedReceiver<IpcCommand>)> {
+    ) -> Result<(IpcServerGuard, mpsc::UnboundedReceiver<IpcRequest>)> {
         if let Some(parent) = socket_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -147,7 +204,6 @@ mod unix_impl {
             {
                 return Err(IpcError::AlreadyRunning);
             }
-            // Stale socket from a previous crash — safe to remove.
             let _ = std::fs::remove_file(&socket_path);
         }
 
@@ -172,14 +228,27 @@ mod unix_impl {
                     if reader.read_line(&mut line).await.is_ok() && !line.trim().is_empty() {
                         let response = match serde_json::from_str::<IpcCommand>(line.trim()) {
                             Ok(IpcCommand::Ping) => IpcResponse::ok("pong"),
-                            Ok(cmd) => {
-                                let _ = tx_clone.send(cmd);
-                                IpcResponse::ok("ok")
+                            Ok(command) => {
+                                let (reply_tx, reply_rx) = oneshot::channel();
+                                if tx_clone
+                                    .send(IpcRequest {
+                                        command,
+                                        reply: reply_tx,
+                                    })
+                                    .is_err()
+                                {
+                                    IpcResponse::err("daemon shutting down")
+                                } else {
+                                    match tokio::time::timeout(Duration::from_secs(5), reply_rx)
+                                        .await
+                                    {
+                                        Ok(Ok(resp)) => resp,
+                                        Ok(Err(_)) => IpcResponse::ok("accepted"),
+                                        Err(_) => IpcResponse::err("daemon timed out"),
+                                    }
+                                }
                             }
-                            Err(err) => IpcResponse {
-                                ok: false,
-                                message: format!("invalid command: {err}"),
-                            },
+                            Err(err) => IpcResponse::err(format!("invalid command: {err}")),
                         };
                         if let Ok(mut encoded) = serde_json::to_string(&response) {
                             encoded.push('\n');
@@ -201,23 +270,41 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn server_receives_commands_and_enforces_single_instance() {
+    async fn server_receives_commands_replies_with_data_and_enforces_single_instance() {
         let dir = tempdir().unwrap();
         let sock = dir.path().join("secopy-test.sock");
 
         let (_guard, mut rx) = start_server(sock.clone()).await.unwrap();
 
-        // Second server on same socket fails with AlreadyRunning.
         assert!(matches!(
             start_server(sock.clone()).await,
             Err(IpcError::AlreadyRunning)
         ));
 
-        let resp = try_send_command(&sock, IpcCommand::Toggle)
-            .await
-            .unwrap()
-            .unwrap();
+        let handler = tokio::spawn(async move {
+            let req = rx.recv().await.unwrap();
+            assert_eq!(
+                req.command,
+                IpcCommand::Read {
+                    index: 0,
+                    tab: None
+                }
+            );
+            let _ = req.reply.send(IpcResponse::ok_data("hello from daemon"));
+        });
+
+        let resp = try_send_command(
+            &sock,
+            IpcCommand::Read {
+                index: 0,
+                tab: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert!(resp.ok);
-        assert_eq!(rx.recv().await, Some(IpcCommand::Toggle));
+        assert_eq!(resp.data.as_deref(), Some("hello from daemon"));
+        handler.await.unwrap();
     }
 }

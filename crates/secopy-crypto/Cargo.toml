@@ -1,0 +1,25 @@
+[package]
+name = "secopy-crypto"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Envelope encryption (AES-256-GCM + Argon2id + zeroize), OS keyring, and sensitive data detection for Secopy"
+
+[dependencies]
+aes-gcm.workspace = true
+argon2.workspace = true
+base64.workspace = true
+keyring.workspace = true
+rand.workspace = true
+regex.workspace = true
+secopy-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+zeroize.workspace = true
+
+[lints]
+workspace = true

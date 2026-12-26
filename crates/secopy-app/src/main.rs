@@ -5,11 +5,13 @@ mod cli;
 mod ui;
 
 use anyhow::Result;
+use chrono::{Duration, Utc};
 use clap::Parser;
-use secopy_core::{AppConfig, AppPaths};
+use secopy_core::{AppConfig, AppPaths, ClipboardContent};
+use secopy_crypto::{KeyringStore, SensitiveDetector};
 use secopy_ipc::{IpcCommand, IpcError};
 use secopy_storage::Storage;
-use tracing::info;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::bridge::EventBridge;
@@ -33,17 +35,26 @@ fn main() -> Result<()> {
 
     let socket_path = paths.ipc_socket_path();
 
-    // If a CLI subcommand was specified, forward it to the running daemon and exit.
+    // If a CLI subcommand was specified, forward to running daemon (or execute offline for storage commands).
     if let Some(subcmd) = cli.command {
-        let ipc_cmd: IpcCommand = subcmd.into();
-        let response = runtime.block_on(secopy_ipc::try_send_command(&socket_path, ipc_cmd))?;
+        let ipc_cmd = subcmd.into_ipc()?;
+        let response =
+            runtime.block_on(secopy_ipc::try_send_command(&socket_path, ipc_cmd.clone()))?;
         if let Some(resp) = response {
             if !resp.ok {
-                anyhow::bail!("daemon rejected command: {}", resp.message);
+                anyhow::bail!("{}", resp.message);
+            }
+            if let Some(data) = resp.data {
+                print!("{data}");
+                if !data.ends_with('\n') {
+                    println!();
+                }
             }
             return Ok(());
         }
-        anyhow::bail!("Secopy is not running. Start it with `secopy` first.");
+
+        // Daemon not running: allow offline storage operations (`read`, `add`, `list`, `tab`).
+        return handle_offline_cli(&paths, ipc_cmd);
     }
 
     // Single-instance check: if Secopy is already running, toggle its window and exit.
@@ -67,6 +78,19 @@ fn main() -> Result<()> {
         &paths.blobs_dir(),
         config.max_items_per_tab,
     )?;
+
+    // Purge any expired items from prior sessions and attempt keyring auto-unlock if configured.
+    let _ = storage.purge_expired_items();
+    if config.use_os_keyring && storage.has_vault().unwrap_or(false) {
+        if let Ok(Some(secret)) = KeyringStore::default().load_passphrase() {
+            match storage.unlock_vault(&secret) {
+                Ok(()) => info!("vault unlocked automatically via OS keyring"),
+                Err(err) => {
+                    warn!(error = %err, "stored OS keyring passphrase failed to unlock vault");
+                }
+            }
+        }
+    }
 
     let platform_services =
         runtime.block_on(secopy_platform::init_platform(&config.toggle_shortcut));
@@ -101,4 +125,109 @@ fn main() -> Result<()> {
         .map_err(|err| anyhow::anyhow!("GUI runtime error: {err}"))?;
 
     Ok(())
+}
+
+fn handle_offline_cli(paths: &AppPaths, cmd: IpcCommand) -> Result<()> {
+    let config = AppConfig::load_from_path(&paths.config_file())?;
+    let storage = Storage::open(
+        &paths.database_file(),
+        &paths.blobs_dir(),
+        config.max_items_per_tab,
+    )?;
+    let _ = storage.purge_expired_items();
+
+    if config.use_os_keyring && storage.has_vault().unwrap_or(false) {
+        if let Ok(Some(secret)) = KeyringStore::default().load_passphrase() {
+            let _ = storage.unlock_vault(&secret);
+        }
+    }
+
+    match cmd {
+        IpcCommand::Read { index, tab } => {
+            let target_tab = resolve_tab(&storage, tab.as_deref())?;
+            let item = storage
+                .get_item_by_index(target_tab.id, index)?
+                .ok_or_else(|| anyhow::anyhow!("no item at index {index}"))?;
+            if item.is_encrypted && item.formats.is_empty() {
+                anyhow::bail!(
+                    "tab '{}' is encrypted and the vault is locked",
+                    target_tab.name
+                );
+            }
+            if let Some(text) = item.primary_text() {
+                println!("{text}");
+            } else {
+                println!("{}", item.preview_text);
+            }
+            Ok(())
+        }
+        IpcCommand::Add {
+            text,
+            tab,
+            sensitive,
+        } => {
+            let target_tab = resolve_tab(&storage, tab.as_deref())?;
+            let content = ClipboardContent::from_text(text);
+            let detected = config.auto_detect_sensitive
+                && SensitiveDetector.inspect_content(&content).is_some();
+            let is_sensitive = sensitive || detected;
+            let expires_at = if is_sensitive && config.sensitive_ttl_seconds > 0 {
+                Some(Utc::now() + Duration::seconds(config.sensitive_ttl_seconds as i64))
+            } else {
+                None
+            };
+            storage.insert_or_bump_with_options(
+                target_tab.id,
+                &content,
+                is_sensitive,
+                expires_at,
+            )?;
+            Ok(())
+        }
+        IpcCommand::List { tab, limit } => {
+            let target_tab = resolve_tab(&storage, tab.as_deref())?;
+            let items = storage.list_items(target_tab.id, limit)?;
+            for (i, item) in items.iter().enumerate() {
+                let preview = if item.is_sensitive && config.mask_sensitive_items {
+                    "•••••••• (sensitive)".to_string()
+                } else {
+                    item.preview_text.replace('\n', " ")
+                };
+                println!("{i}: [{kind}] {preview}", kind = item.kind.badge_label());
+            }
+            Ok(())
+        }
+        IpcCommand::Tab { name, encrypted } => {
+            if let Some(tab_name) = name {
+                if storage.find_tab_by_name(&tab_name)?.is_none() {
+                    storage.create_tab_with_options(
+                        &tab_name,
+                        config.max_items_per_tab,
+                        encrypted,
+                    )?;
+                }
+                println!("{tab_name}");
+            } else {
+                for tab in storage.list_tabs()? {
+                    if tab.is_encrypted {
+                        println!("{} [encrypted]", tab.name);
+                    } else {
+                        println!("{}", tab.name);
+                    }
+                }
+            }
+            Ok(())
+        }
+        _ => anyhow::bail!("Secopy daemon is not running. Start it with `secopy` first."),
+    }
+}
+
+fn resolve_tab(storage: &Storage, name: Option<&str>) -> Result<secopy_core::Tab> {
+    if let Some(tab_name) = name {
+        storage
+            .find_tab_by_name(tab_name)?
+            .ok_or_else(|| anyhow::anyhow!("tab not found: {tab_name}"))
+    } else {
+        Ok(storage.default_tab()?)
+    }
 }

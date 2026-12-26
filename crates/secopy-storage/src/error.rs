@@ -10,6 +10,12 @@ pub enum StorageError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
+    #[error("serialization error: {0}")]
+    Serde(#[from] serde_json::Error),
+
+    #[error("crypto error: {0}")]
+    Crypto(#[from] secopy_crypto::CryptoError),
+
     #[error("storage mutex poisoned")]
     LockPoisoned,
 
@@ -27,6 +33,12 @@ pub enum StorageError {
 
     #[error("tab already exists: {0}")]
     DuplicateTabName(String),
+
+    #[error("vault is locked; unlock the vault first")]
+    VaultLocked,
+
+    #[error("vault is not initialized yet")]
+    VaultNotInitialized,
 }
 
 pub type Result<T> = std::result::Result<T, StorageError>;

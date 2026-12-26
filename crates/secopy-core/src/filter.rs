@@ -78,6 +78,9 @@ mod tests {
             preview_text: content.preview_text(200),
             byte_size: content.total_bytes(),
             formats: content.formats,
+            is_sensitive: false,
+            expires_at: None,
+            is_encrypted: false,
             created_at: Utc::now(),
             updated_at: Utc::now(),
         }

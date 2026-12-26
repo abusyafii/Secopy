@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/secopy-core",
+    "crates/secopy-crypto",
     "crates/secopy-storage",
     "crates/secopy-platform",
     "crates/secopy-ipc",
@@ -18,13 +19,19 @@ repository = "https://github.com/abusyafii/CPMax"
 description = "Secopy — Modern, secure, keyboard-first clipboard manager written in Rust"
 
 [workspace.dependencies]
+aes-gcm = "0.10"
 anyhow = "1"
+argon2 = "0.5"
+base64 = "0.22"
 blake3 = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 directories = "6"
 iced = { version = "0.13", default-features = false, features = ["tiny-skia", "tokio", "image", "svg", "advanced"] }
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "gif"] }
+keyring = { version = "3", default-features = false, features = ["async-secret-service", "crypto-rust", "apple-native", "windows-native"] }
+rand = "0.8"
+regex = "1"
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -34,6 +41,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time"
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+zeroize = { version = "1", features = ["derive"] }
 
 # Linux platform dependencies (pure Rust — no GTK/Qt/libdbus C headers required)
 ashpd = { version = "0.10", default-features = false, features = ["tokio"] }
@@ -44,6 +52,7 @@ zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 # Internal workspace crates
 secopy-core = { path = "crates/secopy-core" }
+secopy-crypto = { path = "crates/secopy-crypto" }
 secopy-storage = { path = "crates/secopy-storage" }
 secopy-platform = { path = "crates/secopy-platform" }
 secopy-ipc = { path = "crates/secopy-ipc" }

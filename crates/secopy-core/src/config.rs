@@ -33,6 +33,11 @@ pub struct AppConfig {
     pub window_width: u32,
     #[serde(deserialize_with = "deserialize_u32_lenient")]
     pub window_height: u32,
+    pub auto_detect_sensitive: bool,
+    pub mask_sensitive_items: bool,
+    pub sensitive_ttl_seconds: u64,
+    pub vault_auto_lock_minutes: u64,
+    pub use_os_keyring: bool,
 }
 
 fn deserialize_u32_lenient<'de, D>(deserializer: D) -> std::result::Result<u32, D::Error>
@@ -90,6 +95,11 @@ impl Default for AppConfig {
             toggle_shortcut: "Super+Shift+V".to_string(),
             window_width: 680,
             window_height: 540,
+            auto_detect_sensitive: true,
+            mask_sensitive_items: true,
+            sensitive_ttl_seconds: 120,
+            vault_auto_lock_minutes: 15,
+            use_os_keyring: true,
         }
     }
 }

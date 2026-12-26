@@ -19,6 +19,7 @@ clap.workspace = true
 iced.workspace = true
 image.workspace = true
 secopy-core.workspace = true
+secopy-crypto.workspace = true
 secopy-ipc.workspace = true
 secopy-platform.workspace = true
 secopy-storage.workspace = true
