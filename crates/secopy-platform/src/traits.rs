@@ -18,12 +18,15 @@ pub struct ClipboardEvent {
 pub struct TrayMenuEntry {
     pub id: i64,
     pub label: String,
+    pub is_protected: bool,
 }
 
 /// User actions originating from the system tray icon/menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayEvent {
     ToggleWindow,
+    OpenPreferences,
+    ToggleVault,
     ToggleMonitoring,
     SelectRecentItem(i64),
     Quit,
@@ -79,9 +82,15 @@ impl ClipboardHandle {
     }
 }
 
-/// Handle used to push updated UI state (monitoring status, recent items) to the system tray.
+/// Handle used to push updated UI state (monitoring status, vault status, recent items) to the system tray.
 pub trait TrayController: Send + Sync {
-    fn update_state(&self, monitoring_enabled: bool, recent_items: Vec<TrayMenuEntry>);
+    fn update_state(
+        &self,
+        monitoring_enabled: bool,
+        has_vault: bool,
+        vault_unlocked: bool,
+        recent_items: Vec<TrayMenuEntry>,
+    );
 }
 
 #[derive(Clone)]
@@ -95,15 +104,29 @@ impl TrayHandle {
         Self { inner }
     }
 
-    pub fn update_state(&self, monitoring_enabled: bool, recent_items: Vec<TrayMenuEntry>) {
-        self.inner.update_state(monitoring_enabled, recent_items);
+    pub fn update_state(
+        &self,
+        monitoring_enabled: bool,
+        has_vault: bool,
+        vault_unlocked: bool,
+        recent_items: Vec<TrayMenuEntry>,
+    ) {
+        self.inner
+            .update_state(monitoring_enabled, has_vault, vault_unlocked, recent_items);
     }
 }
 
 pub struct NoopTray;
 
 impl TrayController for NoopTray {
-    fn update_state(&self, _monitoring_enabled: bool, _recent_items: Vec<TrayMenuEntry>) {}
+    fn update_state(
+        &self,
+        _monitoring_enabled: bool,
+        _has_vault: bool,
+        _vault_unlocked: bool,
+        _recent_items: Vec<TrayMenuEntry>,
+    ) {
+    }
 }
 
 pub struct NoopClipboard;

@@ -11,7 +11,7 @@ use iced::widget::{
     text_editor, text_input, Column, Row,
 };
 use iced::window;
-use iced::{Alignment, Color, Element, Length, Size, Subscription, Task, Theme};
+use iced::{Alignment, Element, Length, Size, Subscription, Task, Theme};
 use image::ImageFormat;
 use secopy_core::model::format_byte_size;
 use secopy_core::{
@@ -26,6 +26,7 @@ use secopy_storage::{sync_tab_with_folder, Storage};
 use tracing::{info, warn};
 
 use crate::bridge::{AppEvent, EventBridge};
+use crate::ui::icons::{glyph, icon_btn, Icon, IconTone};
 use crate::ui::style;
 
 const MAX_DISPLAY_ITEMS: usize = 250;
@@ -52,6 +53,7 @@ pub enum Message {
     WindowCloseRequested(window::Id),
     WindowOpened(window::Id),
     SearchChanged(String),
+    ClearSearch,
     FilterKindChanged(Option<ContentKind>),
     ToggleFilterPinned,
     FilterTagChanged(Option<String>),
@@ -102,6 +104,7 @@ pub enum Message {
     SubmitVaultPassphrase,
     LockVaultNow,
     ForgetKeyringPassphrase,
+    DismissBanner,
     KeyPressed(Key, Modifiers),
 }
 
@@ -159,6 +162,8 @@ pub struct SecopyApp {
     tick_counter: u64,
 
     show_vault_panel: bool,
+    has_vault: bool,
+    vault_unlocked: bool,
     vault_passphrase: String,
     vault_confirm: String,
     save_to_keyring: bool,
@@ -184,6 +189,8 @@ impl SecopyApp {
         let guard = data.config.build_guard();
         let start_hidden = data.start_hidden || data.config.start_hidden;
         let save_to_keyring = data.config.use_os_keyring;
+        let has_vault = data.storage.has_vault().unwrap_or(false);
+        let vault_unlocked = data.storage.is_vault_unlocked();
 
         let mut app = Self {
             paths: data.paths,
@@ -218,6 +225,8 @@ impl SecopyApp {
             sync_dir_input,
             tick_counter: 0,
             show_vault_panel: false,
+            has_vault,
+            vault_unlocked,
             vault_passphrase: String::new(),
             vault_confirm: String::new(),
             save_to_keyring,
@@ -283,6 +292,11 @@ impl SecopyApp {
                 self.filter.query = q;
                 self.selected_index = 0;
                 Task::none()
+            }
+            Message::ClearSearch => {
+                self.filter.query.clear();
+                self.selected_index = 0;
+                text_input::focus(self.search_input_id.clone())
             }
             Message::FilterKindChanged(kind) => {
                 self.filter.kind = kind;
@@ -607,6 +621,9 @@ impl SecopyApp {
             }
             Message::ToggleSettings => {
                 self.show_settings = !self.show_settings;
+                if self.show_settings {
+                    self.show_vault_panel = false;
+                }
                 Task::none()
             }
             Message::ToggleHideOnCopy => {
@@ -638,6 +655,12 @@ impl SecopyApp {
                     self.revealed_items.clear();
                     self.reload_active_tab();
                     self.sync_tray();
+                    let kept_pinned = self.items.iter().filter(|i| i.is_pinned).count();
+                    if kept_pinned > 0 {
+                        self.status_banner = Some(format!(
+                            "Cleared unpinned items ({kept_pinned} pinned item(s) kept)."
+                        ));
+                    }
                 }
                 Task::none()
             }
@@ -687,6 +710,9 @@ impl SecopyApp {
             }
             Message::ToggleVaultPanel => {
                 self.show_vault_panel = !self.show_vault_panel;
+                if self.show_vault_panel {
+                    self.show_settings = false;
+                }
                 self.vault_passphrase.clear();
                 self.vault_confirm.clear();
                 if self.show_vault_panel {
@@ -727,255 +753,382 @@ impl SecopyApp {
                 }
                 Task::none()
             }
+            Message::DismissBanner => {
+                self.status_banner = None;
+                Task::none()
+            }
             Message::KeyPressed(key, modifiers) => self.handle_key_press(&key, modifiers),
         }
     }
 
     pub fn view(&self, _window: window::Id) -> Element<'_, Message> {
-        let p = style::palette(self.config.theme);
+        let mode = self.config.theme;
+        let p = style::palette(mode);
         let filtered = self.filtered_items();
 
-        let header = self.view_header(p);
-        let tab_bar = self.view_tab_bar(p);
-        let filter_bar = self.view_filter_bar(p, filtered.len());
+        let header = self.view_header(&p);
+        let tab_bar = self.view_tab_bar(&p);
+        let filter_bar = self.view_filter_bar(&p, filtered.len());
 
         let mut body = Column::new()
             .spacing(10)
-            .padding(14)
+            .padding([14, 16])
             .push(header)
             .push(tab_bar)
             .push(filter_bar);
 
         if let Some(banner) = &self.status_banner {
             body = body.push(
-                container(text(banner).size(13).color(p.warning))
-                    .padding([8, 12])
-                    .width(Length::Fill)
-                    .style(style::badge_container(p.warning)),
+                container(
+                    row![
+                        text(banner).size(12).color(p.warning).width(Length::Fill),
+                        icon_btn(
+                            mode,
+                            Icon::X,
+                            "Dismiss",
+                            IconTone::Ghost,
+                            13.0,
+                            Message::DismissBanner
+                        ),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 12])
+                .width(Length::Fill)
+                .style(style::pill_badge(p.warning)),
             );
         }
 
         if self.clipboard.backend_name() == "noop" {
             body = body.push(
                 container(
-                    text("Clipboard monitoring inactive: on GNOME Wayland, enable assets/gnome-extension (secopy-clipboard@abusyafii.github.io).")
+                    text("Clipboard monitoring inactive — enable assets/gnome-extension on GNOME Wayland.")
                         .size(12)
                         .color(p.warning),
                 )
-                .padding([8, 12])
+                .padding([7, 12])
                 .width(Length::Fill)
-                .style(style::badge_container(p.warning)),
+                .style(style::pill_badge(p.warning)),
             );
         }
 
         if self.show_vault_panel {
-            body = body.push(self.view_vault_panel(p));
+            body = body.push(self.view_vault_panel(&p));
         }
 
         if self.show_settings {
-            body = body.push(self.view_settings_panel(p));
+            body = body.push(self.view_settings_panel(&p));
         }
 
         if !matches!(self.meta_editor, MetaEditorState::Closed) {
-            body = body.push(self.view_meta_editor_panel(p));
+            body = body.push(self.view_meta_editor_panel(&p));
         }
 
         if !matches!(self.editor, EditorState::Closed) {
-            body = body.push(self.view_editor_panel(p));
+            body = body.push(self.view_editor_panel(&p));
         }
 
         if self.is_active_tab_locked() {
-            body = body.push(self.view_locked_tab_placeholder(p));
+            body = body.push(self.view_locked_tab_placeholder(&p));
         } else {
-            body = body.push(self.view_item_list(p, &filtered));
+            body = body.push(self.view_item_list(&p, &filtered));
         }
 
-        body = body.push(Self::view_footer(p));
+        body = body.push(Self::view_footer(mode, &p));
 
         container(body)
             .width(Length::Fill)
             .height(Length::Fill)
-            .style(style::root_container(self.config.theme))
+            .style(style::root_container(mode))
             .into()
     }
 
-    fn view_header(&self, p: style::Palette) -> Element<'_, Message> {
+    fn view_header(&self, p: &style::Palette) -> Element<'_, Message> {
         let mode = self.config.theme;
-        let status_color = if self.config.monitoring_enabled {
-            p.accent
-        } else {
-            p.warning
-        };
-        let status_label = if self.config.monitoring_enabled {
-            "Monitoring"
-        } else {
-            "Paused"
-        };
+        let has_vault = self.has_vault;
+        let vault_unlocked = self.vault_unlocked;
 
-        let has_vault = self.storage.has_vault().unwrap_or(false);
-        let (vault_label, vault_color) = if self.storage.is_vault_unlocked() {
-            ("Vault Open", p.accent)
+        let (vault_icon, vault_tip, vault_tone) = if vault_unlocked {
+            (
+                Icon::LockOpen,
+                "Vault unlocked (click to manage)",
+                IconTone::Active,
+            )
         } else if has_vault {
-            ("Vault Locked", p.warning)
+            (
+                Icon::Lock,
+                "Vault locked (click to unlock)",
+                IconTone::Warning,
+            )
         } else {
-            ("Vault", p.text_muted)
+            (Icon::Lock, "Set up encrypted Vault", IconTone::Ghost)
         };
 
-        let search = text_input("Search text, tags, notes... (Ctrl+F)", &self.filter.query)
-            .id(self.search_input_id.clone())
-            .on_input(Message::SearchChanged)
-            .padding([8, 12])
-            .size(14)
-            .width(Length::Fill);
+        let (mon_icon, mon_tip, mon_tone) = if self.config.monitoring_enabled {
+            (
+                Icon::Pause,
+                "Monitoring active (click to pause)",
+                IconTone::Active,
+            )
+        } else {
+            (
+                Icon::Play,
+                "Monitoring paused (click to resume)",
+                IconTone::Warning,
+            )
+        };
+
+        let (theme_icon, theme_tip) = match mode {
+            ThemeMode::Dark => (Icon::Sun, "Switch to Light theme"),
+            ThemeMode::Light => (Icon::Moon, "Switch to Dark theme"),
+        };
+
+        let mut search_row = row![
+            glyph(Icon::Search, 15.0, p.text_muted),
+            text_input("Search history, tags, notes…", &self.filter.query)
+                .id(self.search_input_id.clone())
+                .on_input(Message::SearchChanged)
+                .padding([6, 4])
+                .size(13)
+                .style(style::borderless_input(mode))
+                .width(Length::Fill),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        if !self.filter.query.is_empty() {
+            search_row = search_row.push(icon_btn(
+                mode,
+                Icon::X,
+                "Clear search",
+                IconTone::Ghost,
+                13.0,
+                Message::ClearSearch,
+            ));
+        }
+
+        let search_box = container(search_row)
+            .padding([3, 10])
+            .width(Length::Fill)
+            .style(style::search_box_container(mode));
 
         row![
             iced_image(self.app_logo.clone())
                 .width(Length::Fixed(28.0))
                 .height(Length::Fixed(28.0)),
-            text(APP_NAME).size(18).color(p.accent),
-            search,
-            button(text(vault_label).size(12).color(vault_color))
-                .padding([6, 10])
-                .style(style::subtle_button(mode))
-                .on_press(Message::ToggleVaultPanel),
-            button(text(status_label).size(12).color(status_color))
-                .padding([6, 10])
-                .style(style::subtle_button(mode))
-                .on_press(Message::ToggleMonitoring),
-            button(text("+ Item").size(12))
-                .padding([6, 10])
-                .style(style::subtle_button(mode))
-                .on_press(Message::StartNewItem),
-            button(
-                text(if self.config.theme == ThemeMode::Dark {
-                    "Light"
+            search_box,
+            icon_btn(
+                mode,
+                vault_icon,
+                vault_tip,
+                vault_tone,
+                16.0,
+                Message::ToggleVaultPanel
+            ),
+            icon_btn(
+                mode,
+                mon_icon,
+                mon_tip,
+                mon_tone,
+                16.0,
+                Message::ToggleMonitoring
+            ),
+            icon_btn(
+                mode,
+                Icon::Plus,
+                "New text item",
+                IconTone::Ghost,
+                16.0,
+                Message::StartNewItem
+            ),
+            icon_btn(
+                mode,
+                theme_icon,
+                theme_tip,
+                IconTone::Ghost,
+                16.0,
+                Message::ToggleTheme
+            ),
+            icon_btn(
+                mode,
+                Icon::Settings,
+                "Settings, Folder Sync & Scripts",
+                if self.show_settings {
+                    IconTone::Active
                 } else {
-                    "Dark"
-                })
-                .size(12)
-            )
-            .padding([6, 10])
-            .style(style::subtle_button(mode))
-            .on_press(Message::ToggleTheme),
-            button(text("Settings").size(12))
-                .padding([6, 10])
-                .style(style::subtle_button(mode))
-                .on_press(Message::ToggleSettings),
+                    IconTone::Ghost
+                },
+                16.0,
+                Message::ToggleSettings,
+            ),
         ]
-        .spacing(8)
+        .spacing(6)
         .align_y(Alignment::Center)
         .into()
     }
 
-    fn view_tab_bar(&self, p: style::Palette) -> Element<'_, Message> {
+    fn view_tab_bar(&self, p: &style::Palette) -> Element<'_, Message> {
         let mode = self.config.theme;
-        let mut tabs_row = Row::new().spacing(6).align_y(Alignment::Center);
+        let mut tabs_row = Row::new().spacing(4).align_y(Alignment::Center);
 
         for tab in &self.tabs {
             let active = tab.id == self.active_tab_id;
-            let mut label = if tab.is_encrypted {
-                format!("[Vault] {}", tab.name)
-            } else {
-                tab.name.clone()
-            };
-            if tab.sync_dir.is_some() {
-                label.push_str(" [Sync]");
+            let fg = if active { p.accent } else { p.text_muted };
+
+            let mut tab_content = Row::new().spacing(5).align_y(Alignment::Center);
+            if tab.is_encrypted {
+                tab_content = tab_content.push(glyph(
+                    if self.vault_unlocked {
+                        Icon::LockOpen
+                    } else {
+                        Icon::Lock
+                    },
+                    12.0,
+                    fg,
+                ));
             }
+            if tab.sync_dir.is_some() {
+                tab_content = tab_content.push(glyph(Icon::FolderSync, 12.0, fg));
+            }
+            tab_content = tab_content.push(text(&tab.name).size(12.5));
+
             tabs_row = tabs_row.push(
-                button(text(label).size(13))
-                    .padding([5, 12])
-                    .style(style::tab_button(mode, active))
+                button(tab_content)
+                    .padding([5, 11])
+                    .style(style::tab_pill(mode, active))
                     .on_press(Message::SelectTab(tab.id)),
             );
+
             if active && !tab.is_default {
-                tabs_row = tabs_row.push(
-                    button(text("×").size(12))
-                        .padding([5, 8])
-                        .style(style::danger_button(mode))
-                        .on_press(Message::DeleteTab(tab.id)),
-                );
+                tabs_row = tabs_row.push(icon_btn(
+                    mode,
+                    Icon::X,
+                    "Delete tab",
+                    IconTone::Danger,
+                    12.0,
+                    Message::DeleteTab(tab.id),
+                ));
             }
         }
 
         if self.creating_tab {
-            tabs_row = tabs_row.push(
-                text_input("New tab name...", &self.new_tab_name)
-                    .id(self.new_tab_input_id.clone())
-                    .on_input(Message::NewTabNameChanged)
-                    .on_submit(Message::CreateTabSubmitted)
-                    .padding([4, 8])
-                    .size(13)
-                    .width(Length::Fixed(130.0)),
-            );
-            tabs_row = tabs_row.push(
-                button(
-                    text(if self.new_tab_encrypted {
-                        "Encrypted: ON"
-                    } else {
-                        "Encrypted: OFF"
-                    })
-                    .size(11),
+            tabs_row = tabs_row
+                .push(
+                    text_input("Tab name…", &self.new_tab_name)
+                        .id(self.new_tab_input_id.clone())
+                        .on_input(Message::NewTabNameChanged)
+                        .on_submit(Message::CreateTabSubmitted)
+                        .padding([4, 8])
+                        .size(12)
+                        .style(style::modern_input(mode))
+                        .width(Length::Fixed(120.0)),
                 )
-                .padding([5, 8])
-                .style(style::tab_button(mode, self.new_tab_encrypted))
-                .on_press(Message::ToggleNewTabEncrypted),
-            );
-            tabs_row = tabs_row.push(
-                button(text("Add").size(12))
-                    .padding([5, 10])
-                    .style(style::tab_button(mode, true))
-                    .on_press(Message::CreateTabSubmitted),
-            );
+                .push(icon_btn(
+                    mode,
+                    if self.new_tab_encrypted {
+                        Icon::Lock
+                    } else {
+                        Icon::LockOpen
+                    },
+                    if self.new_tab_encrypted {
+                        "Encrypted tab: ON"
+                    } else {
+                        "Encrypted tab: OFF"
+                    },
+                    if self.new_tab_encrypted {
+                        IconTone::Active
+                    } else {
+                        IconTone::Ghost
+                    },
+                    13.0,
+                    Message::ToggleNewTabEncrypted,
+                ))
+                .push(icon_btn(
+                    mode,
+                    Icon::Check,
+                    "Create tab",
+                    IconTone::Accent,
+                    13.0,
+                    Message::CreateTabSubmitted,
+                ))
+                .push(icon_btn(
+                    mode,
+                    Icon::X,
+                    "Cancel",
+                    IconTone::Ghost,
+                    13.0,
+                    Message::ToggleNewTabInput,
+                ));
+        } else {
+            tabs_row = tabs_row.push(icon_btn(
+                mode,
+                Icon::Plus,
+                "New tab",
+                IconTone::Ghost,
+                14.0,
+                Message::ToggleNewTabInput,
+            ));
         }
 
-        tabs_row = tabs_row.push(
-            button(text(if self.creating_tab { "Cancel" } else { "+ Tab" }).size(12))
-                .padding([5, 10])
-                .style(style::subtle_button(mode))
-                .on_press(Message::ToggleNewTabInput),
-        );
-
         tabs_row = tabs_row.push(horizontal_space());
-        tabs_row = tabs_row.push(
-            button(text("Clear Unpinned").size(12))
-                .padding([5, 10])
-                .style(style::danger_button(mode))
-                .on_press(Message::ClearActiveTab),
-        );
+        tabs_row = tabs_row.push(icon_btn(
+            mode,
+            Icon::Trash,
+            "Clear unpinned items in tab",
+            IconTone::Danger,
+            14.0,
+            Message::ClearActiveTab,
+        ));
 
-        container(tabs_row)
-            .width(Length::Fill)
-            .padding([4, 0])
-            .style(move |_| container::Style {
-                text_color: Some(p.text_primary),
-                ..Default::default()
-            })
-            .into()
+        container(tabs_row).width(Length::Fill).into()
     }
 
-    fn view_filter_bar(&self, p: style::Palette, visible_count: usize) -> Element<'_, Message> {
+    fn view_filter_bar(&self, p: &style::Palette, visible_count: usize) -> Element<'_, Message> {
         let mode = self.config.theme;
-        let filter_btn = |label: &'static str, kind: Option<ContentKind>| {
+        let kind_btn = |icon: Icon, tip: &'static str, kind: Option<ContentKind>| {
             let active = self.filter.kind == kind;
-            button(text(label).size(12))
-                .padding([4, 10])
-                .style(style::tab_button(mode, active))
-                .on_press(Message::FilterKindChanged(kind))
+            icon_btn(
+                mode,
+                icon,
+                tip,
+                if active {
+                    IconTone::Active
+                } else {
+                    IconTone::Ghost
+                },
+                14.0,
+                Message::FilterKindChanged(kind),
+            )
         };
 
         let mut bar = Row::new()
-            .spacing(6)
+            .spacing(4)
             .align_y(Alignment::Center)
-            .push(filter_btn("All", None))
-            .push(filter_btn("Text", Some(ContentKind::Text)))
-            .push(filter_btn("Images", Some(ContentKind::Image)))
-            .push(filter_btn("HTML", Some(ContentKind::Html)))
-            .push(
-                button(text("Pinned").size(12))
-                    .padding([4, 10])
-                    .style(style::tab_button(mode, self.filter.only_pinned))
-                    .on_press(Message::ToggleFilterPinned),
-            );
+            .push(kind_btn(Icon::Layers, "All items", None))
+            .push(kind_btn(
+                Icon::FileText,
+                "Text items",
+                Some(ContentKind::Text),
+            ))
+            .push(kind_btn(
+                Icon::Image,
+                "Image items",
+                Some(ContentKind::Image),
+            ))
+            .push(kind_btn(Icon::Code, "HTML items", Some(ContentKind::Html)))
+            .push(icon_btn(
+                mode,
+                Icon::Pin,
+                "Pinned items only",
+                if self.filter.only_pinned {
+                    IconTone::Active
+                } else {
+                    IconTone::Ghost
+                },
+                14.0,
+                Message::ToggleFilterPinned,
+            ));
 
         for tag in self.available_tags.iter().take(6) {
             let active = self
@@ -986,34 +1139,34 @@ impl SecopyApp {
             let next = if active { None } else { Some(tag.clone()) };
             bar = bar.push(
                 button(text(format!("#{tag}")).size(11))
-                    .padding([4, 8])
-                    .style(style::tab_button(mode, active))
+                    .padding([3, 9])
+                    .style(style::tag_chip(mode, active))
                     .on_press(Message::FilterTagChanged(next)),
             );
         }
 
         bar = bar.push(horizontal_space()).push(
-            text(format!("{visible_count} items"))
-                .size(12)
+            text(format!("{visible_count}"))
+                .size(11)
                 .color(p.text_muted),
         );
 
         bar.into()
     }
 
-    fn view_meta_editor_panel(&self, p: style::Palette) -> Element<'_, Message> {
+    fn view_meta_editor_panel(&self, p: &style::Palette) -> Element<'_, Message> {
         let mode = self.config.theme;
-        let (label, placeholder, val, on_change, on_submit) = match &self.meta_editor {
+        let (icon, placeholder, val, on_change, on_submit) = match &self.meta_editor {
             MetaEditorState::AddingTag { value, .. } => (
-                "Add Tag:",
-                "e.g. work, snippet, url",
+                Icon::Tag,
+                "Add tag (e.g. work, rust, url)…",
                 value.as_str(),
                 Message::TagInputChanged as fn(String) -> Message,
                 Message::SubmitAddTag,
             ),
             MetaEditorState::EditingNote { value, .. } => (
-                "Edit Note:",
-                "Write a note (leave empty to remove)...",
+                Icon::StickyNote,
+                "Write a note (leave empty to clear)…",
                 value.as_str(),
                 Message::NoteInputChanged as fn(String) -> Message,
                 Message::SubmitNote,
@@ -1022,162 +1175,209 @@ impl SecopyApp {
         };
 
         let content = row![
-            text(label).size(13).color(p.accent),
+            glyph(icon, 15.0, p.accent),
             text_input(placeholder, val)
                 .id(self.meta_input_id.clone())
                 .on_input(on_change)
                 .on_submit(on_submit.clone())
                 .padding([6, 10])
                 .size(13)
+                .style(style::modern_input(mode))
                 .width(Length::Fill),
-            button(text("Save").size(12))
-                .padding([6, 12])
-                .style(style::tab_button(mode, true))
-                .on_press(on_submit),
-            button(text("Cancel").size(12))
-                .padding([6, 10])
-                .style(style::subtle_button(mode))
-                .on_press(Message::CancelMetaEditor),
+            icon_btn(mode, Icon::Check, "Save", IconTone::Accent, 14.0, on_submit),
+            icon_btn(
+                mode,
+                Icon::X,
+                "Cancel (Esc)",
+                IconTone::Ghost,
+                14.0,
+                Message::CancelMetaEditor
+            ),
         ]
         .spacing(8)
         .align_y(Alignment::Center);
 
         container(content)
-            .padding(10)
+            .padding([10, 12])
             .width(Length::Fill)
             .style(style::surface_container(mode))
             .into()
     }
 
-    fn view_vault_panel(&self, p: style::Palette) -> Element<'_, Message> {
+    fn view_vault_panel(&self, p: &style::Palette) -> Element<'_, Message> {
         let mode = self.config.theme;
-        let has_vault = self.storage.has_vault().unwrap_or(false);
-        let is_unlocked = self.storage.is_vault_unlocked();
+        let has_vault = self.has_vault;
+        let is_unlocked = self.vault_unlocked;
 
         let title = if is_unlocked {
-            "Secopy Vault (Unlocked — AES-256-GCM + Argon2id)"
+            "Vault Unlocked · AES-256-GCM + Argon2id"
         } else if has_vault {
-            "Unlock Secopy Vault"
+            "Unlock Encrypted Vault"
         } else {
-            "Initialize Secopy Vault (Envelope Encryption)"
+            "Initialize Encrypted Vault"
         };
 
-        let mut panel = Column::new().spacing(8).push(
+        let mut panel = Column::new().spacing(10).push(
             row![
-                text(title).size(14).color(p.accent),
+                glyph(
+                    if is_unlocked {
+                        Icon::LockOpen
+                    } else {
+                        Icon::Lock
+                    },
+                    15.0,
+                    p.accent,
+                ),
+                text(title).size(13).color(p.text_primary),
                 horizontal_space(),
-                button(text("Close").size(12))
-                    .padding([4, 10])
-                    .style(style::subtle_button(mode))
-                    .on_press(Message::ToggleVaultPanel),
+                icon_btn(
+                    mode,
+                    Icon::X,
+                    "Close",
+                    IconTone::Ghost,
+                    14.0,
+                    Message::ToggleVaultPanel
+                ),
             ]
+            .spacing(8)
             .align_y(Alignment::Center),
         );
 
         if is_unlocked {
             panel = panel.push(
                 row![
-                    button(text("Lock Vault Now").size(12))
-                        .padding([6, 12])
-                        .style(style::danger_button(mode))
-                        .on_press(Message::LockVaultNow),
-                    button(text("Forget Keyring Passphrase").size(12))
-                        .padding([6, 12])
-                        .style(style::subtle_button(mode))
-                        .on_press(Message::ForgetKeyringPassphrase),
-                ]
-                .spacing(8),
-            );
-            panel = panel.push(
-                row![
-                    text_input("New master passphrase...", &self.vault_passphrase)
+                    text_input("New passphrase…", &self.vault_passphrase)
                         .id(self.vault_input_id.clone())
                         .secure(true)
                         .on_input(Message::VaultPassphraseChanged)
                         .padding([6, 10])
-                        .size(13)
+                        .size(12.5)
+                        .style(style::modern_input(mode))
                         .width(Length::Fill),
-                    text_input("Confirm new passphrase...", &self.vault_confirm)
+                    text_input("Confirm…", &self.vault_confirm)
                         .secure(true)
                         .on_input(Message::VaultConfirmChanged)
                         .on_submit(Message::SubmitVaultPassphrase)
                         .padding([6, 10])
-                        .size(13)
+                        .size(12.5)
+                        .style(style::modern_input(mode))
                         .width(Length::Fill),
-                    button(text("Change Passphrase").size(12))
-                        .padding([6, 12])
-                        .style(style::tab_button(mode, true))
-                        .on_press(Message::SubmitVaultPassphrase),
+                    icon_btn(
+                        mode,
+                        Icon::Check,
+                        "Change master passphrase",
+                        IconTone::Accent,
+                        14.0,
+                        Message::SubmitVaultPassphrase,
+                    ),
+                    icon_btn(
+                        mode,
+                        Icon::Key,
+                        "Forget passphrase in OS keyring",
+                        IconTone::Ghost,
+                        14.0,
+                        Message::ForgetKeyringPassphrase,
+                    ),
+                    icon_btn(
+                        mode,
+                        Icon::Lock,
+                        "Lock Vault now & wipe RAM",
+                        IconTone::Danger,
+                        14.0,
+                        Message::LockVaultNow,
+                    ),
                 ]
-                .spacing(8)
+                .spacing(6)
                 .align_y(Alignment::Center),
             );
         } else {
-            let mut inputs = row![text_input("Master passphrase...", &self.vault_passphrase)
+            let mut inputs = row![text_input("Master passphrase…", &self.vault_passphrase)
                 .id(self.vault_input_id.clone())
                 .secure(true)
                 .on_input(Message::VaultPassphraseChanged)
                 .on_submit(Message::SubmitVaultPassphrase)
                 .padding([6, 10])
-                .size(13)
+                .size(12.5)
+                .style(style::modern_input(mode))
                 .width(Length::Fill),]
-            .spacing(8)
+            .spacing(6)
             .align_y(Alignment::Center);
 
             if !has_vault {
                 inputs = inputs.push(
-                    text_input("Confirm passphrase...", &self.vault_confirm)
+                    text_input("Confirm passphrase…", &self.vault_confirm)
                         .secure(true)
                         .on_input(Message::VaultConfirmChanged)
                         .on_submit(Message::SubmitVaultPassphrase)
                         .padding([6, 10])
-                        .size(13)
+                        .size(12.5)
+                        .style(style::modern_input(mode))
                         .width(Length::Fill),
                 );
             }
 
             inputs = inputs
-                .push(
-                    button(
-                        text(if self.save_to_keyring {
-                            "Keyring: Save"
-                        } else {
-                            "Keyring: Off"
-                        })
-                        .size(12),
-                    )
-                    .padding([6, 10])
-                    .style(style::tab_button(mode, self.save_to_keyring))
-                    .on_press(Message::ToggleSaveToKeyring),
-                )
-                .push(
-                    button(text(if has_vault { "Unlock" } else { "Create Vault" }).size(12))
-                        .padding([6, 12])
-                        .style(style::tab_button(mode, true))
-                        .on_press(Message::SubmitVaultPassphrase),
-                );
+                .push(icon_btn(
+                    mode,
+                    Icon::Key,
+                    if self.save_to_keyring {
+                        "Save passphrase to OS keyring: ON"
+                    } else {
+                        "Save passphrase to OS keyring: OFF"
+                    },
+                    if self.save_to_keyring {
+                        IconTone::Active
+                    } else {
+                        IconTone::Ghost
+                    },
+                    14.0,
+                    Message::ToggleSaveToKeyring,
+                ))
+                .push(icon_btn(
+                    mode,
+                    if has_vault {
+                        Icon::LockOpen
+                    } else {
+                        Icon::Check
+                    },
+                    if has_vault {
+                        "Unlock Vault"
+                    } else {
+                        "Create Vault"
+                    },
+                    IconTone::Accent,
+                    14.0,
+                    Message::SubmitVaultPassphrase,
+                ));
 
             panel = panel.push(inputs);
         }
 
         container(panel)
-            .padding(12)
+            .padding([12, 14])
             .width(Length::Fill)
             .style(style::surface_container(mode))
             .into()
     }
 
-    fn view_locked_tab_placeholder(&self, p: style::Palette) -> Element<'_, Message> {
+    fn view_locked_tab_placeholder(&self, p: &style::Palette) -> Element<'_, Message> {
         let mode = self.config.theme;
         let box_content = column![
-            text("Encrypted Tab Locked").size(16).color(p.warning),
-            text("Payloads in this tab are encrypted at rest with AES-256-GCM. Unlock your Vault to view or copy items.")
-                .size(13)
+            glyph(Icon::Lock, 32.0, p.warning),
+            text("Encrypted Vault Locked")
+                .size(15)
+                .color(p.text_primary),
+            text("Items in this tab are encrypted at rest with AES-256-GCM.")
+                .size(12.5)
                 .color(p.text_muted),
-            button(text("Unlock Vault").size(13))
-                .padding([8, 16])
-                .style(style::tab_button(mode, true))
-                .on_press(Message::ToggleVaultPanel),
+            icon_btn(
+                mode,
+                Icon::LockOpen,
+                "Unlock Vault",
+                IconTone::Accent,
+                18.0,
+                Message::ToggleVaultPanel,
+            ),
         ]
         .spacing(10)
         .align_x(Alignment::Center);
@@ -1190,11 +1390,14 @@ impl SecopyApp {
             .into()
     }
 
-    fn view_settings_panel(&self, p: style::Palette) -> Element<'_, Message> {
+    fn view_settings_panel(&self, p: &style::Palette) -> Element<'_, Message> {
         let mode = self.config.theme;
         let scripts = self.script_engine.loaded_script_names();
         let scripts_label = if scripts.is_empty() {
-            format!("Rhai hooks: none ({})", self.paths.scripts_dir().display())
+            format!(
+                "Rhai hooks: none  ·  {}",
+                self.paths.scripts_dir().display()
+            )
         } else {
             format!("Rhai hooks ({}): {}", scripts.len(), scripts.join(", "))
         };
@@ -1207,114 +1410,136 @@ impl SecopyApp {
 
         let mut panel = column![
             row![
-                text("Settings, Folder Sync & Automation")
-                    .size(14)
-                    .color(p.text_primary),
+                glyph(Icon::Settings, 15.0, p.accent),
+                text("Settings & Automation").size(13).color(p.text_primary),
                 horizontal_space(),
-                button(text("Close").size(12))
-                    .padding([4, 10])
-                    .style(style::subtle_button(mode))
-                    .on_press(Message::ToggleSettings),
+                icon_btn(
+                    mode,
+                    Icon::EyeOff,
+                    if self.config.hide_on_copy {
+                        "Hide window on copy: ON"
+                    } else {
+                        "Hide window on copy: OFF"
+                    },
+                    if self.config.hide_on_copy {
+                        IconTone::Active
+                    } else {
+                        IconTone::Ghost
+                    },
+                    14.0,
+                    Message::ToggleHideOnCopy,
+                ),
+                icon_btn(
+                    mode,
+                    Icon::Shield,
+                    if self.config.auto_detect_sensitive {
+                        "Auto-detect secrets: ON"
+                    } else {
+                        "Auto-detect secrets: OFF"
+                    },
+                    if self.config.auto_detect_sensitive {
+                        IconTone::Active
+                    } else {
+                        IconTone::Ghost
+                    },
+                    14.0,
+                    Message::ToggleAutoDetectSensitive,
+                ),
+                icon_btn(
+                    mode,
+                    Icon::Eye,
+                    if self.config.mask_sensitive_items {
+                        "Mask sensitive previews: ON"
+                    } else {
+                        "Mask sensitive previews: OFF"
+                    },
+                    if self.config.mask_sensitive_items {
+                        IconTone::Active
+                    } else {
+                        IconTone::Ghost
+                    },
+                    14.0,
+                    Message::ToggleMaskSensitive,
+                ),
+                icon_btn(
+                    mode,
+                    Icon::Key,
+                    if self.config.use_os_keyring {
+                        "OS Keyring auto-unlock: ON"
+                    } else {
+                        "OS Keyring auto-unlock: OFF"
+                    },
+                    if self.config.use_os_keyring {
+                        IconTone::Active
+                    } else {
+                        IconTone::Ghost
+                    },
+                    14.0,
+                    Message::ToggleUseKeyring,
+                ),
+                icon_btn(
+                    mode,
+                    Icon::X,
+                    "Close",
+                    IconTone::Ghost,
+                    14.0,
+                    Message::ToggleSettings
+                ),
             ]
+            .spacing(6)
             .align_y(Alignment::Center),
-            row![
-                text(format!("Backend: {}", self.clipboard.backend_name()))
-                    .size(12)
-                    .color(p.text_muted),
-                text("•").size(12).color(p.text_muted),
-                text(format!(
-                    "Sensitive TTL: {}s",
-                    self.config.sensitive_ttl_seconds
-                ))
-                .size(12)
-                .color(p.text_muted),
-                text("•").size(12).color(p.text_muted),
-                text(format!(
-                    "Auto-lock: {}m",
-                    self.config.vault_auto_lock_minutes
-                ))
-                .size(12)
-                .color(p.text_muted),
-            ]
-            .spacing(8),
-            row![
-                button(
-                    text(if self.config.hide_on_copy {
-                        "Hide on copy: ON"
-                    } else {
-                        "Hide on copy: OFF"
-                    })
-                    .size(12)
-                )
-                .padding([5, 10])
-                .style(style::subtle_button(mode))
-                .on_press(Message::ToggleHideOnCopy),
-                button(
-                    text(if self.config.auto_detect_sensitive {
-                        "Detect secrets: ON"
-                    } else {
-                        "Detect secrets: OFF"
-                    })
-                    .size(12)
-                )
-                .padding([5, 10])
-                .style(style::subtle_button(mode))
-                .on_press(Message::ToggleAutoDetectSensitive),
-                button(
-                    text(if self.config.mask_sensitive_items {
-                        "Mask secrets: ON"
-                    } else {
-                        "Mask secrets: OFF"
-                    })
-                    .size(12)
-                )
-                .padding([5, 10])
-                .style(style::subtle_button(mode))
-                .on_press(Message::ToggleMaskSensitive),
-                button(
-                    text(if self.config.use_os_keyring {
-                        "OS Keyring: ON"
-                    } else {
-                        "OS Keyring: OFF"
-                    })
-                    .size(12)
-                )
-                .padding([5, 10])
-                .style(style::subtle_button(mode))
-                .on_press(Message::ToggleUseKeyring),
-            ]
-            .spacing(8),
+            text(format!(
+                "Backend: {}  ·  Secret TTL: {}s  ·  Auto-lock: {}m",
+                self.clipboard.backend_name(),
+                self.config.sensitive_ttl_seconds,
+                self.config.vault_auto_lock_minutes,
+            ))
+            .size(11.5)
+            .color(p.text_muted),
         ]
         .spacing(8);
 
         if active_is_encrypted {
             panel = panel.push(
-                text("Folder Sync is disabled for encrypted tabs to prevent plaintext leakage.")
-                    .size(11)
+                text("Folder Sync is disabled on encrypted tabs to prevent plaintext leakage.")
+                    .size(11.5)
                     .color(p.warning),
             );
         } else {
             panel = panel.push(
                 row![
-                    text("Tab Sync Dir:").size(12).color(p.text_muted),
-                    text_input("/path/to/sync/folder", &self.sync_dir_input)
+                    glyph(Icon::FolderSync, 14.0, p.text_muted),
+                    text_input("Folder sync path for active tab…", &self.sync_dir_input)
                         .on_input(Message::SyncDirInputChanged)
                         .on_submit(Message::SaveSyncDirAndSync)
-                        .padding([4, 8])
+                        .padding([5, 9])
                         .size(12)
+                        .style(style::modern_input(mode))
                         .width(Length::Fill),
-                    button(text("Save & Sync").size(11))
-                        .padding([5, 10])
-                        .style(style::tab_button(mode, true))
-                        .on_press(Message::SaveSyncDirAndSync),
-                    button(text("Sync Now").size(11))
-                        .padding([5, 10])
-                        .style(style::subtle_button(mode))
-                        .on_press(Message::SyncActiveTabNow),
-                    button(text("Clear").size(11))
-                        .padding([5, 8])
-                        .style(style::danger_button(mode))
-                        .on_press(Message::ClearSyncDir),
+                    icon_btn(
+                        mode,
+                        Icon::Check,
+                        "Save path & sync now",
+                        IconTone::Accent,
+                        13.0,
+                        Message::SaveSyncDirAndSync,
+                    ),
+                    icon_btn(
+                        mode,
+                        Icon::Refresh,
+                        "Sync active tab now",
+                        IconTone::Ghost,
+                        13.0,
+                        Message::SyncActiveTabNow,
+                    ),
+                    icon_btn(
+                        mode,
+                        Icon::Trash,
+                        "Disable folder sync",
+                        IconTone::Danger,
+                        13.0,
+                        Message::ClearSyncDir,
+                    ),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -1325,60 +1550,67 @@ impl SecopyApp {
             row![
                 text(scripts_label).size(11).color(p.text_muted),
                 horizontal_space(),
-                button(text("Reload Scripts").size(11))
-                    .padding([4, 10])
-                    .style(style::subtle_button(mode))
-                    .on_press(Message::ReloadScripts),
+                icon_btn(
+                    mode,
+                    Icon::Refresh,
+                    "Reload Rhai automation scripts",
+                    IconTone::Ghost,
+                    13.0,
+                    Message::ReloadScripts,
+                ),
             ]
             .align_y(Alignment::Center),
         );
 
-        panel = panel.push(
-            text(format!("DB: {}", self.paths.database_file().display()))
-                .size(11)
-                .color(p.text_muted),
-        );
-
         container(panel)
-            .padding(12)
+            .padding([12, 14])
             .width(Length::Fill)
             .style(style::surface_container(mode))
             .into()
     }
 
-    fn view_editor_panel(&self, p: style::Palette) -> Element<'_, Message> {
+    fn view_editor_panel(&self, p: &style::Palette) -> Element<'_, Message> {
         let mode = self.config.theme;
         let (title, content) = match &self.editor {
-            EditorState::EditingItem { content, .. } => ("Edit Clipboard Item", content),
+            EditorState::EditingItem { content, .. } => ("Edit Item", content),
             EditorState::CreatingNew { content } => ("New Text Item", content),
             EditorState::Closed => return column![].into(),
         };
 
         let editor_widget = text_editor(content)
             .on_action(Message::EditorAction)
-            .height(Length::Fixed(130.0));
+            .height(Length::Fixed(128.0));
 
         let panel = column![
             row![
-                text(title).size(14).color(p.accent),
+                glyph(Icon::Pencil, 14.0, p.accent),
+                text(title).size(13).color(p.text_primary),
                 horizontal_space(),
-                button(text("Cancel (Esc)").size(12))
-                    .padding([5, 10])
-                    .style(style::subtle_button(mode))
-                    .on_press(Message::CancelEditor),
-                button(text("Save").size(12))
-                    .padding([5, 12])
-                    .style(style::tab_button(mode, true))
-                    .on_press(Message::SaveEditor),
+                icon_btn(
+                    mode,
+                    Icon::X,
+                    "Cancel (Esc)",
+                    IconTone::Ghost,
+                    14.0,
+                    Message::CancelEditor
+                ),
+                icon_btn(
+                    mode,
+                    Icon::Check,
+                    "Save item",
+                    IconTone::Accent,
+                    14.0,
+                    Message::SaveEditor
+                ),
             ]
-            .spacing(8)
+            .spacing(6)
             .align_y(Alignment::Center),
             editor_widget,
         ]
         .spacing(8);
 
         container(panel)
-            .padding(12)
+            .padding([12, 14])
             .width(Length::Fill)
             .style(style::surface_container(mode))
             .into()
@@ -1386,18 +1618,18 @@ impl SecopyApp {
 
     fn view_item_list<'a>(
         &'a self,
-        p: style::Palette,
+        p: &style::Palette,
         filtered: &[&'a ClipboardItem],
     ) -> Element<'a, Message> {
         let mode = self.config.theme;
 
         if filtered.is_empty() {
             let empty_msg = if self.filter.is_empty() {
-                "No clipboard entries yet. Copy text or an image anywhere to capture it."
+                "Clipboard is empty — copy text or an image anywhere to capture it."
             } else {
                 "No items match your current filter."
             };
-            return container(text(empty_msg).size(14).color(p.text_muted))
+            return container(text(empty_msg).size(13).color(p.text_muted))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .center_x(Length::Fill)
@@ -1405,7 +1637,7 @@ impl SecopyApp {
                 .into();
         }
 
-        let mut list = Column::new().spacing(8).width(Length::Fill);
+        let mut list = Column::new().spacing(7).width(Length::Fill);
 
         for (idx, item) in filtered.iter().enumerate() {
             let selected = idx == self.selected_index;
@@ -1413,169 +1645,180 @@ impl SecopyApp {
                 && self.config.mask_sensitive_items
                 && !self.revealed_items.contains(&item.id);
 
-            let badge_color = match item.kind {
-                ContentKind::Text => p.accent,
-                ContentKind::Image => Color::from_rgb8(0x38, 0xBD, 0xF8),
-                ContentKind::Html => Color::from_rgb8(0xA7, 0x8B, 0xFA),
-                ContentKind::Other => p.text_muted,
-            };
-
-            let index_label = if idx < 9 {
-                format!("#{}", idx + 1)
-            } else {
-                format!("{}", idx + 1)
+            let (kind_icon, badge_color) = match item.kind {
+                ContentKind::Text => (Icon::FileText, p.accent),
+                ContentKind::Image => (Icon::Image, p.info),
+                ContentKind::Html => (Icon::Code, p.purple),
+                ContentKind::Other => (Icon::Layers, p.text_muted),
             };
 
             let mut meta_row = row![
-                container(text(index_label).size(11))
-                    .padding([2, 6])
-                    .style(style::badge_container(p.text_muted)),
-                container(text(item.kind.badge_label()).size(11))
-                    .padding([2, 6])
-                    .style(style::badge_container(badge_color)),
+                text(format!("{}", idx + 1)).size(11).color(p.text_muted),
+                glyph(kind_icon, 13.0, badge_color),
             ]
             .spacing(6)
             .align_y(Alignment::Center);
 
             if item.is_pinned {
-                meta_row = meta_row.push(
-                    container(text("PIN").size(10))
-                        .padding([2, 6])
-                        .style(style::badge_container(Color::from_rgb8(0x38, 0xBD, 0xF8))),
-                );
+                meta_row = meta_row.push(glyph(Icon::Pin, 12.0, p.info));
             }
-
             if item.is_encrypted {
-                meta_row = meta_row.push(
-                    container(text("VAULT").size(10))
-                        .padding([2, 6])
-                        .style(style::badge_container(p.accent)),
-                );
+                meta_row = meta_row.push(glyph(Icon::Lock, 12.0, p.accent));
             }
-
             if item.is_sensitive {
-                meta_row = meta_row.push(
-                    container(text("SENSITIVE").size(10))
-                        .padding([2, 6])
-                        .style(style::badge_container(p.warning)),
-                );
+                meta_row = meta_row.push(glyph(Icon::Shield, 12.0, p.warning));
             }
-
             if let Some(exp) = item.expires_at {
                 meta_row = meta_row.push(
                     container(text(format_expiry_countdown(exp)).size(10))
                         .padding([2, 6])
-                        .style(style::badge_container(p.danger)),
+                        .style(style::pill_badge(p.danger)),
                 );
             }
 
             meta_row = meta_row
                 .push(
-                    text(format_byte_size(item.byte_size))
-                        .size(11)
-                        .color(p.text_muted),
-                )
-                .push(text("•").size(11).color(p.text_muted))
-                .push(
-                    text(format_relative_time(item.updated_at))
-                        .size(11)
-                        .color(p.text_muted),
+                    text(format!(
+                        "{} · {}",
+                        format_byte_size(item.byte_size),
+                        format_relative_time(item.updated_at),
+                    ))
+                    .size(11)
+                    .color(p.text_muted),
                 )
                 .push(horizontal_space());
 
             if selected {
                 if item.is_sensitive && self.config.mask_sensitive_items {
-                    meta_row = meta_row.push(
-                        button(text(if is_masked { "Reveal" } else { "Hide" }).size(11))
-                            .padding([3, 8])
-                            .style(style::subtle_button(mode))
-                            .on_press(Message::ToggleRevealItem(item.id)),
-                    );
+                    meta_row = meta_row.push(icon_btn(
+                        mode,
+                        if is_masked { Icon::Eye } else { Icon::EyeOff },
+                        if is_masked {
+                            "Reveal secret"
+                        } else {
+                            "Hide secret"
+                        },
+                        IconTone::Ghost,
+                        13.0,
+                        Message::ToggleRevealItem(item.id),
+                    ));
                 }
 
                 meta_row = meta_row
-                    .push(
-                        button(text("Copy").size(11))
-                            .padding([3, 8])
-                            .style(style::tab_button(mode, true))
-                            .on_press(Message::CopyItem(item.id)),
-                    )
-                    .push(
-                        button(text(if item.is_pinned { "Unpin" } else { "Pin" }).size(11))
-                            .padding([3, 8])
-                            .style(style::subtle_button(mode))
-                            .on_press(Message::TogglePinItem(item.id)),
-                    )
-                    .push(
-                        button(text("+Tag").size(11))
-                            .padding([3, 8])
-                            .style(style::subtle_button(mode))
-                            .on_press(Message::StartAddTag(item.id)),
-                    )
-                    .push(
-                        button(text("Note").size(11))
-                            .padding([3, 8])
-                            .style(style::subtle_button(mode))
-                            .on_press(Message::StartEditNote(item.id)),
-                    )
-                    .push(
-                        button(text("Edit").size(11))
-                            .padding([3, 8])
-                            .style(style::subtle_button(mode))
-                            .on_press(Message::StartEditItem(item.id)),
-                    )
-                    .push(
-                        button(text("↑").size(11))
-                            .padding([3, 6])
-                            .style(style::subtle_button(mode))
-                            .on_press(Message::MoveItemUp(item.id)),
-                    )
-                    .push(
-                        button(text("↓").size(11))
-                            .padding([3, 6])
-                            .style(style::subtle_button(mode))
-                            .on_press(Message::MoveItemDown(item.id)),
-                    );
+                    .push(icon_btn(
+                        mode,
+                        Icon::Copy,
+                        "Copy (Enter)",
+                        IconTone::Accent,
+                        13.0,
+                        Message::CopyItem(item.id),
+                    ))
+                    .push(icon_btn(
+                        mode,
+                        if item.is_pinned {
+                            Icon::PinOff
+                        } else {
+                            Icon::Pin
+                        },
+                        if item.is_pinned { "Unpin" } else { "Pin item" },
+                        if item.is_pinned {
+                            IconTone::Active
+                        } else {
+                            IconTone::Ghost
+                        },
+                        13.0,
+                        Message::TogglePinItem(item.id),
+                    ))
+                    .push(icon_btn(
+                        mode,
+                        Icon::Tag,
+                        "Add tag",
+                        IconTone::Ghost,
+                        13.0,
+                        Message::StartAddTag(item.id),
+                    ))
+                    .push(icon_btn(
+                        mode,
+                        Icon::StickyNote,
+                        "Edit note",
+                        IconTone::Ghost,
+                        13.0,
+                        Message::StartEditNote(item.id),
+                    ))
+                    .push(icon_btn(
+                        mode,
+                        Icon::Pencil,
+                        "Edit text (F2)",
+                        IconTone::Ghost,
+                        13.0,
+                        Message::StartEditItem(item.id),
+                    ))
+                    .push(icon_btn(
+                        mode,
+                        Icon::ArrowUp,
+                        "Move up (Ctrl+Up)",
+                        IconTone::Ghost,
+                        13.0,
+                        Message::MoveItemUp(item.id),
+                    ))
+                    .push(icon_btn(
+                        mode,
+                        Icon::ArrowDown,
+                        "Move down (Ctrl+Down)",
+                        IconTone::Ghost,
+                        13.0,
+                        Message::MoveItemDown(item.id),
+                    ));
 
                 if let Some(other_tab) = self.tabs.iter().find(|t| t.id != self.active_tab_id) {
-                    meta_row = meta_row.push(
-                        button(text(format!("→ {}", other_tab.name)).size(11))
-                            .padding([3, 8])
-                            .style(style::subtle_button(mode))
-                            .on_press(Message::MoveItemToTab(item.id, other_tab.id)),
-                    );
+                    meta_row = meta_row.push(icon_btn(
+                        mode,
+                        Icon::FolderInput,
+                        format!("Move to '{}'", other_tab.name),
+                        IconTone::Ghost,
+                        13.0,
+                        Message::MoveItemToTab(item.id, other_tab.id),
+                    ));
                 }
 
-                meta_row = meta_row.push(
-                    button(text("Del").size(11))
-                        .padding([3, 8])
-                        .style(style::danger_button(mode))
-                        .on_press(Message::DeleteItem(item.id)),
-                );
+                meta_row = meta_row.push(icon_btn(
+                    mode,
+                    Icon::Trash,
+                    "Delete (Del)",
+                    IconTone::Danger,
+                    13.0,
+                    Message::DeleteItem(item.id),
+                ));
             }
 
             let mut card_content = Column::new().spacing(6).push(meta_row);
 
             if is_masked {
                 card_content = card_content.push(
-                    text("••••••••••••••  (sensitive — click Reveal to inspect)")
+                    text("••••••••••••••  (sensitive — click eye icon to reveal)")
                         .size(13)
                         .color(p.warning),
                 );
             } else if let Some(handle) = self.image_thumbs.get(&item.id) {
                 card_content = card_content.push(
                     iced_image(handle.clone())
-                        .height(Length::Fixed(110.0))
+                        .height(Length::Fixed(108.0))
                         .content_fit(iced::ContentFit::Contain),
                 );
             } else {
                 card_content =
-                    card_content.push(text(&item.preview_text).size(13).color(p.text_primary));
+                    card_content.push(text(&item.preview_text).size(13.5).color(p.text_primary));
             }
 
             if let Some(note) = &item.note {
-                card_content =
-                    card_content.push(text(format!("Note: {note}")).size(12).color(p.text_muted));
+                card_content = card_content.push(
+                    row![
+                        glyph(Icon::StickyNote, 11.0, p.text_muted),
+                        text(note).size(11.5).color(p.text_secondary),
+                    ]
+                    .spacing(5)
+                    .align_y(Alignment::Center),
+                );
             }
 
             if !item.tags.is_empty() {
@@ -1583,39 +1826,38 @@ impl SecopyApp {
                 for tag in &item.tags {
                     if selected {
                         tags_row = tags_row.push(
-                            button(text(format!("#{tag} ×")).size(11))
-                                .padding([2, 6])
-                                .style(style::subtle_button(mode))
-                                .on_press(Message::RemoveTag(item.id, tag.clone())),
+                            button(
+                                row![
+                                    text(format!("#{tag}")).size(11),
+                                    glyph(Icon::X, 10.0, p.purple),
+                                ]
+                                .spacing(4)
+                                .align_y(Alignment::Center),
+                            )
+                            .padding([2, 8])
+                            .style(style::tag_chip(mode, false))
+                            .on_press(Message::RemoveTag(item.id, tag.clone())),
                         );
                     } else {
                         tags_row = tags_row.push(
-                            container(text(format!("#{tag}")).size(11))
-                                .padding([2, 6])
-                                .style(style::badge_container(Color::from_rgb8(0xA7, 0x8B, 0xFA))),
+                            container(text(format!("#{tag}")).size(10.5))
+                                .padding([2, 8])
+                                .style(style::pill_badge(p.purple)),
                         );
                     }
                 }
                 card_content = card_content.push(tags_row);
             }
 
-            let card = button(
-                container(card_content)
-                    .padding([10, 12])
-                    .width(Length::Fill)
-                    .style(style::card_container(mode, selected)),
-            )
-            .padding(0)
-            .width(Length::Fill)
-            .style(|_, _| button::Style {
-                background: None,
-                ..Default::default()
-            })
-            .on_press(if selected {
-                Message::CopyItem(item.id)
-            } else {
-                Message::SelectItem(idx)
-            });
+            let card = button(card_content)
+                .padding([10, 14])
+                .width(Length::Fill)
+                .style(style::card_button(mode, selected))
+                .on_press(if selected {
+                    Message::CopyItem(item.id)
+                } else {
+                    Message::SelectItem(idx)
+                });
 
             list = list.push(card);
         }
@@ -1626,14 +1868,35 @@ impl SecopyApp {
             .into()
     }
 
-    fn view_footer(p: style::Palette) -> Element<'static, Message> {
-        row![
-            text("Enter: Copy  •  ↑/↓: Navigate  •  Ctrl+1..9: Quick Copy  •  F2: Edit  •  Del: Delete  •  Esc: Hide")
-                .size(11)
-                .color(p.text_muted),
+    fn view_footer(mode: ThemeMode, p: &style::Palette) -> Element<'static, Message> {
+        let hint = |key: &'static str, label: &'static str| -> Element<'static, Message> {
+            row![
+                container(text(key).size(10.5))
+                    .padding([2, 6])
+                    .style(style::keycap_badge(mode)),
+                text(label).size(11).color(p.text_muted),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .into()
+        };
+
+        let strip = row![
+            hint("Enter", "Copy"),
+            hint("Up/Down", "Navigate"),
+            hint("Ctrl+1-9", "Quick"),
+            hint("F2", "Edit"),
+            hint("Del", "Remove"),
+            hint("Esc", "Hide"),
         ]
-        .align_y(Alignment::Center)
-        .into()
+        .spacing(12)
+        .align_y(Alignment::Center);
+
+        container(strip)
+            .width(Length::Fill)
+            .center_x(Length::Fill)
+            .padding([2, 0])
+            .into()
     }
 
     fn handle_background_event(&mut self, event: AppEvent) -> Task<Message> {
@@ -1705,6 +1968,21 @@ impl SecopyApp {
             }
             AppEvent::Tray(tray_event) => match tray_event {
                 TrayEvent::ToggleWindow => self.toggle_main_window(),
+                TrayEvent::OpenPreferences => {
+                    self.show_settings = true;
+                    self.show_vault_panel = false;
+                    self.open_main_window()
+                }
+                TrayEvent::ToggleVault => {
+                    if self.storage.is_vault_unlocked() {
+                        self.lock_vault_state("Vault locked from system tray.");
+                        Task::none()
+                    } else {
+                        self.show_vault_panel = true;
+                        self.show_settings = false;
+                        self.open_main_window()
+                    }
+                }
                 TrayEvent::ToggleMonitoring => self.update(Message::ToggleMonitoring),
                 TrayEvent::SelectRecentItem(id) => self.copy_item_to_clipboard(id),
                 TrayEvent::Quit => iced::exit(),
@@ -2226,6 +2504,8 @@ impl SecopyApp {
                         warn!(error = %err, "failed to store passphrase in OS keyring");
                     }
                 }
+                self.has_vault = self.storage.has_vault().unwrap_or(true);
+                self.vault_unlocked = self.storage.is_vault_unlocked();
                 self.show_vault_panel = false;
                 self.status_banner = Some(msg.to_string());
                 self.reload_active_tab();
@@ -2239,6 +2519,7 @@ impl SecopyApp {
 
     fn lock_vault_state(&mut self, banner: &str) {
         self.storage.lock_vault();
+        self.vault_unlocked = false;
         self.revealed_items.clear();
         self.image_thumbs.clear();
         self.editor = EditorState::Closed;
@@ -2272,7 +2553,7 @@ impl SecopyApp {
             .iter()
             .find(|t| t.id == self.active_tab_id)
             .is_some_and(|t| t.is_encrypted);
-        is_tab_encrypted && !self.storage.is_vault_unlocked()
+        is_tab_encrypted && !self.vault_unlocked
     }
 
     fn handle_key_press(&mut self, key: &Key, modifiers: Modifiers) -> Task<Message> {
@@ -2485,18 +2766,28 @@ impl SecopyApp {
             .unwrap_or_default()
             .into_iter()
             .map(|item| {
-                let label = if item.is_sensitive || item.is_encrypted {
-                    "•••••••• (protected)".to_string()
+                let is_protected = item.is_sensitive || item.is_encrypted;
+                let label = if is_protected {
+                    "••••••••".to_string()
                 } else {
-                    let single_line = item.preview_text.replace('\n', " ");
-                    single_line.chars().take(48).collect()
+                    item.preview_text.replace('\n', " ").trim().to_string()
                 };
-                TrayMenuEntry { id: item.id, label }
+                TrayMenuEntry {
+                    id: item.id,
+                    label,
+                    is_protected,
+                }
             })
             .collect();
 
-        self.tray
-            .update_state(self.config.monitoring_enabled, recent);
+        let has_vault = self.storage.has_vault().unwrap_or(false);
+        let vault_unlocked = self.storage.is_vault_unlocked();
+        self.tray.update_state(
+            self.config.monitoring_enabled,
+            has_vault,
+            vault_unlocked,
+            recent,
+        );
     }
 
     fn save_config(&self) {
@@ -2523,21 +2814,21 @@ fn build_thumbnail_handle(raw_bytes: &[u8]) -> Option<iced_image::Handle> {
 fn format_relative_time(ts: DateTime<Utc>) -> String {
     let secs = (Utc::now() - ts).num_seconds().max(0);
     if secs < 60 {
-        "just now".to_string()
+        "now".to_string()
     } else if secs < 3600 {
-        format!("{}m ago", secs / 60)
+        format!("{}m", secs / 60)
     } else if secs < 86_400 {
-        format!("{}h ago", secs / 3600)
+        format!("{}h", secs / 3600)
     } else {
-        format!("{}d ago", secs / 86_400)
+        format!("{}d", secs / 86_400)
     }
 }
 
 fn format_expiry_countdown(expires_at: DateTime<Utc>) -> String {
     let secs = (expires_at - Utc::now()).num_seconds().max(0);
     if secs < 60 {
-        format!("TTL {secs}s")
+        format!("{secs}s")
     } else {
-        format!("TTL {}m{}s", secs / 60, secs % 60)
+        format!("{}m{}s", secs / 60, secs % 60)
     }
 }

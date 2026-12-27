@@ -87,12 +87,13 @@ pub fn sync_tab_with_folder(
         disk_entries.push((hash, sanitized, path));
     }
 
-    // 2. Snapshot existing items in the tab.
+    // 2. Snapshot existing items and previously deleted tombstones in the tab.
     let existing_items = storage.list_items(tab_id, tab.max_items.max(500))?;
     let mut known_db_hashes: HashSet<String> = existing_items
         .iter()
         .map(|item| item.content_hash.clone())
         .collect();
+    let tombstones = storage.list_sync_tombstones(tab_id)?;
 
     // 3. Export non-sensitive, non-expiring items whose content hash is not yet on disk.
     for item in &existing_items {
@@ -125,9 +126,10 @@ pub fn sync_tab_with_folder(
         }
     }
 
-    // 4. Import files from sync_dir into the tab if their BLAKE3 hash is not yet in the tab.
+    // 4. Import files from sync_dir into the tab if their BLAKE3 hash is neither present
+    //    nor tombstoned (explicitly deleted/cleared by the user).
     for (hash, sanitized, path) in disk_entries {
-        if known_db_hashes.contains(&hash) {
+        if known_db_hashes.contains(&hash) || tombstones.contains(&hash) {
             continue;
         }
         storage.insert_or_bump(tab_id, &sanitized)?;
@@ -137,6 +139,23 @@ pub fn sync_tab_with_folder(
     }
 
     Ok(summary)
+}
+
+/// Removes Secopy-exported files (`secopy-<hash12>.(txt|png|jpg|webp)`) for deleted/cleared
+/// items so they do not linger on disk or re-import during subsequent folder syncs.
+/// User-authored files with custom filenames are intentionally left untouched on disk
+/// (and prevented from re-importing via `sync_tombstones`).
+pub(crate) fn remove_exported_files(sync_dir: &str, content_hashes: &[String]) {
+    let dir = Path::new(sync_dir);
+    for hash in content_hashes {
+        let hash_prefix: String = hash.chars().take(12).collect();
+        for ext in ["txt", "png", "jpg", "webp"] {
+            let path = dir.join(format!("secopy-{hash_prefix}.{ext}"));
+            if path.is_file() {
+                let _ = fs::remove_file(&path);
+            }
+        }
+    }
 }
 
 fn mime_for_extension(ext: &str) -> Option<&'static str> {

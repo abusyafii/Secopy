@@ -75,3 +75,13 @@ cast_sign_loss = "allow"
 cast_possible_wrap = "allow"
 too_many_lines = "allow"
 struct_excessive_bools = "allow"
+
+# Optimize third-party rendering/image crates even in dev builds so GUI stays snappy.
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

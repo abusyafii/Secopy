@@ -4,7 +4,7 @@ pub mod blob;
 pub mod error;
 pub mod sync;
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -23,7 +23,7 @@ pub use crate::sync::{sync_tab_with_folder, SyncSummary};
 const PREVIEW_MAX_CHARS: usize = 240;
 const ENCRYPTED_PLACEHOLDER: &str = "[Locked — unlock vault to view]";
 
-const SCHEMA_SQL: &str = r"
+const TABLES_SQL: &str = r"
 CREATE TABLE IF NOT EXISTS tabs (
     id           INTEGER PRIMARY KEY AUTOINCREMENT,
     name         TEXT NOT NULL UNIQUE,
@@ -72,6 +72,15 @@ CREATE TABLE IF NOT EXISTS vault_meta (
     updated_at    TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS sync_tombstones (
+    tab_id       INTEGER NOT NULL REFERENCES tabs(id) ON DELETE CASCADE,
+    content_hash TEXT NOT NULL,
+    deleted_at   TEXT NOT NULL,
+    PRIMARY KEY (tab_id, content_hash)
+);
+";
+
+const INDEXES_SQL: &str = r"
 CREATE INDEX IF NOT EXISTS idx_items_tab_pos ON items(tab_id, is_pinned DESC, position ASC);
 CREATE INDEX IF NOT EXISTS idx_items_tab_hash ON items(tab_id, content_hash);
 CREATE INDEX IF NOT EXISTS idx_items_expires ON items(expires_at);
@@ -109,8 +118,9 @@ impl Storage {
              PRAGMA foreign_keys = ON;
              PRAGMA synchronous = NORMAL;",
         )?;
-        conn.execute_batch(SCHEMA_SQL)?;
+        conn.execute_batch(TABLES_SQL)?;
         migrate_legacy_columns(&conn)?;
+        conn.execute_batch(INDEXES_SQL)?;
 
         let storage = Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -360,6 +370,10 @@ impl Storage {
             "UPDATE tabs SET sync_dir = ?1 WHERE id = ?2",
             params![cleaned, tab_id],
         )?;
+        conn.execute(
+            "DELETE FROM sync_tombstones WHERE tab_id = ?1",
+            params![tab_id],
+        )?;
         Ok(())
     }
 
@@ -436,6 +450,12 @@ impl Storage {
                 "SELECT COALESCE(MIN(position), 0) - 1 FROM items WHERE tab_id = ?1",
                 params![tab_id],
                 |r| r.get(0),
+            )?;
+
+            // Explicitly inserting or re-copying content lifts any previous sync tombstone.
+            tx.execute(
+                "DELETE FROM sync_tombstones WHERE tab_id = ?1 AND content_hash = ?2",
+                params![tab_id, content_hash],
             )?;
 
             let existing_id: Option<i64> = tx
@@ -566,9 +586,11 @@ impl Storage {
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
 
+        let mut tags_by_item = load_tags_for_tab(&conn, tab_id)?;
         let mut items = Vec::with_capacity(rows.len());
         for row in rows {
-            items.push(self.hydrate_item(&conn, row, vault_session.as_ref())?);
+            let item_tags = tags_by_item.remove(&row.id).unwrap_or_default();
+            items.push(self.hydrate_item(&conn, row, Some(item_tags), vault_session.as_ref())?);
         }
         Ok(items)
     }
@@ -605,7 +627,12 @@ impl Storage {
             .optional()?;
 
         match row {
-            Some(r) => Ok(Some(self.hydrate_item(&conn, r, vault_session.as_ref())?)),
+            Some(r) => Ok(Some(self.hydrate_item(
+                &conn,
+                r,
+                None,
+                vault_session.as_ref(),
+            )?)),
             None => Ok(None),
         }
     }
@@ -773,9 +800,42 @@ impl Storage {
     }
 
     pub fn delete_item(&self, item_id: i64) -> Result<()> {
-        {
-            let conn = self.lock()?;
-            conn.execute("DELETE FROM items WHERE id = ?1", params![item_id])?;
+        let sync_cleanup: Option<(String, String)> = {
+            let mut conn = self.lock()?;
+            let tx = conn.transaction()?;
+            let info: Option<(i64, String, Option<String>)> = tx
+                .query_row(
+                    "SELECT i.tab_id, i.content_hash, t.sync_dir
+                     FROM items i
+                     JOIN tabs t ON t.id = i.tab_id
+                     WHERE i.id = ?1",
+                    params![item_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+
+            tx.execute("DELETE FROM items WHERE id = ?1", params![item_id])?;
+
+            let cleanup = if let Some((tab_id, content_hash, Some(sync_dir))) = info {
+                if sync_dir.trim().is_empty() {
+                    None
+                } else {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO sync_tombstones (tab_id, content_hash, deleted_at)
+                         VALUES (?1, ?2, ?3)",
+                        params![tab_id, content_hash, Utc::now().to_rfc3339()],
+                    )?;
+                    Some((sync_dir, content_hash))
+                }
+            } else {
+                None
+            };
+            tx.commit()?;
+            cleanup
+        };
+
+        if let Some((sync_dir, content_hash)) = sync_cleanup {
+            sync::remove_exported_files(&sync_dir, &[content_hash]);
         }
         let _ = self.prune_unreferenced_blobs();
         Ok(())
@@ -783,15 +843,69 @@ impl Storage {
 
     /// Clears all unpinned items in `tab_id` (pinned items remain protected).
     pub fn clear_tab(&self, tab_id: i64) -> Result<()> {
-        {
-            let conn = self.lock()?;
-            conn.execute(
+        let sync_cleanup: Option<(String, Vec<String>)> = {
+            let mut conn = self.lock()?;
+            let tx = conn.transaction()?;
+            let sync_dir: Option<String> = tx
+                .query_row(
+                    "SELECT sync_dir FROM tabs WHERE id = ?1",
+                    params![tab_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten()
+                .filter(|s: &String| !s.trim().is_empty());
+
+            let deleted_hashes: Vec<String> = if sync_dir.is_some() {
+                let mut stmt = tx.prepare(
+                    "SELECT content_hash FROM items WHERE tab_id = ?1 AND is_pinned = 0",
+                )?;
+                let collected = stmt
+                    .query_map(params![tab_id], |r| r.get::<_, String>(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                drop(stmt);
+                collected
+            } else {
+                Vec::new()
+            };
+
+            tx.execute(
                 "DELETE FROM items WHERE tab_id = ?1 AND is_pinned = 0",
                 params![tab_id],
             )?;
+
+            if let Some(dir) = sync_dir {
+                let now = Utc::now().to_rfc3339();
+                for hash in &deleted_hashes {
+                    tx.execute(
+                        "INSERT OR REPLACE INTO sync_tombstones (tab_id, content_hash, deleted_at)
+                         VALUES (?1, ?2, ?3)",
+                        params![tab_id, hash, now],
+                    )?;
+                }
+                tx.commit()?;
+                Some((dir, deleted_hashes))
+            } else {
+                tx.commit()?;
+                None
+            }
+        };
+
+        if let Some((sync_dir, hashes)) = sync_cleanup {
+            sync::remove_exported_files(&sync_dir, &hashes);
         }
         let _ = self.prune_unreferenced_blobs();
         Ok(())
+    }
+
+    pub(crate) fn list_sync_tombstones(&self, tab_id: i64) -> Result<HashSet<String>> {
+        let conn = self.lock()?;
+        let mut stmt =
+            conn.prepare("SELECT content_hash FROM sync_tombstones WHERE tab_id = ?1")?;
+        let hashes = stmt
+            .query_map(params![tab_id], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<HashSet<_>, _>>()?;
+        Ok(hashes)
     }
 
     /// Permanently removes all items whose `expires_at` timestamp has passed and prunes orphan blobs.
@@ -937,9 +1051,13 @@ impl Storage {
         &self,
         conn: &Connection,
         row: RawItemRow,
+        preloaded_tags: Option<Vec<String>>,
         vault_session: Option<&VaultSession>,
     ) -> Result<ClipboardItem> {
-        let tags = load_tags(conn, row.id)?;
+        let tags = match preloaded_tags {
+            Some(t) => t,
+            None => load_tags(conn, row.id)?,
+        };
 
         if row.is_encrypted && vault_session.is_none() {
             return Ok(ClipboardItem {
@@ -1081,6 +1199,24 @@ fn load_tags(conn: &Connection, item_id: i64) -> Result<Vec<String>> {
         .query_map(params![item_id], |r| r.get::<_, String>(0))?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok(tags)
+}
+
+fn load_tags_for_tab(conn: &Connection, tab_id: i64) -> Result<HashMap<i64, Vec<String>>> {
+    let mut stmt = conn.prepare(
+        "SELECT t.item_id, t.tag
+         FROM item_tags t
+         JOIN items i ON i.id = t.item_id
+         WHERE i.tab_id = ?1
+         ORDER BY t.tag ASC",
+    )?;
+    let mut map: HashMap<i64, Vec<String>> = HashMap::new();
+    for row in stmt.query_map(params![tab_id], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    })? {
+        let (item_id, tag) = row?;
+        map.entry(item_id).or_default().push(tag);
+    }
+    Ok(map)
 }
 
 fn format_aad(item_id: i64, mime: &str) -> String {
@@ -1397,5 +1533,128 @@ mod tests {
 
         assert_eq!(store.purge_expired_items().unwrap(), 1);
         assert_eq!(store.purge_expired_items().unwrap(), 0);
+    }
+
+    #[test]
+    fn migrates_phase1_schema_cleanly() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("legacy.db");
+        let blobs_dir = dir.path().join("blobs");
+
+        // Create a raw Phase 1 database without Phase 2/3 columns.
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE tabs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    position INTEGER NOT NULL,
+                    max_items INTEGER NOT NULL DEFAULT 500,
+                    is_default INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE TABLE items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    tab_id INTEGER NOT NULL REFERENCES tabs(id) ON DELETE CASCADE,
+                    position INTEGER NOT NULL,
+                    content_hash TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    preview_text TEXT NOT NULL,
+                    byte_size INTEGER NOT NULL,
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
+                CREATE TABLE item_formats (
+                    item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+                    mime_type TEXT NOT NULL,
+                    inline_data BLOB,
+                    blob_hash TEXT,
+                    PRIMARY KEY (item_id, mime_type)
+                );
+                INSERT INTO tabs (name, position, max_items, is_default) VALUES ('Clipboard', 0, 500, 1);",
+            )
+            .unwrap();
+        }
+
+        // Opening with latest Storage must migrate all columns and indexes cleanly.
+        let store = Storage::open(&db_path, &blobs_dir, 500).unwrap();
+        let tab = store.default_tab().unwrap();
+        let item = store
+            .insert_or_bump(tab.id, &ClipboardContent::from_text("post-migration item"))
+            .unwrap();
+        store.set_pinned(item.id, true).unwrap();
+        store.add_tag(item.id, "migrated").unwrap();
+        store.set_note(item.id, Some("ok")).unwrap();
+
+        let listed = store.list_items(tab.id, 10).unwrap();
+        assert_eq!(listed.len(), 1);
+        assert!(listed[0].is_pinned);
+        assert_eq!(listed[0].tags, vec!["migrated"]);
+        assert_eq!(listed[0].note.as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn folder_sync_respects_delete_and_clear() {
+        let blobs = tempdir().unwrap();
+        let sync_folder = tempdir().unwrap();
+        let store = Storage::open_in_memory(blobs.path(), 50).unwrap();
+        let tab = store.default_tab().unwrap();
+        store
+            .set_tab_sync_dir(tab.id, sync_folder.path().to_str())
+            .unwrap();
+
+        let item_a = store
+            .insert_or_bump(tab.id, &ClipboardContent::from_text("alpha snippet"))
+            .unwrap();
+        let item_b = store
+            .insert_or_bump(tab.id, &ClipboardContent::from_text("beta snippet"))
+            .unwrap();
+        let external_path = sync_folder.path().join("external.txt");
+        std::fs::write(&external_path, "from user disk").unwrap();
+
+        let guard = secopy_core::ClipboardGuard::default();
+        let first = sync_tab_with_folder(&store, tab.id, &guard).unwrap();
+        assert_eq!(first.exported, 2);
+        assert_eq!(first.imported, 1);
+
+        // Deleting a single exported item removes its secopy-* file and prevents re-import.
+        let prefix_a: String = item_a.content_hash.chars().take(12).collect();
+        let exported_a = sync_folder.path().join(format!("secopy-{prefix_a}.txt"));
+        assert!(exported_a.is_file());
+
+        store.delete_item(item_a.id).unwrap();
+        assert!(!exported_a.exists());
+
+        let after_del = sync_tab_with_folder(&store, tab.id, &guard).unwrap();
+        assert_eq!(after_del.imported, 0);
+        assert_eq!(store.list_items(tab.id, 20).unwrap().len(), 2);
+
+        // Clearing the tab removes remaining exported files, leaves user's external.txt intact,
+        // and prevents any cleared item from resurrecting on subsequent sync ticks.
+        let prefix_b: String = item_b.content_hash.chars().take(12).collect();
+        let exported_b = sync_folder.path().join(format!("secopy-{prefix_b}.txt"));
+        assert!(exported_b.is_file());
+
+        store.clear_tab(tab.id).unwrap();
+        assert!(!exported_b.exists());
+        assert!(external_path.is_file());
+
+        let after_clear = sync_tab_with_folder(&store, tab.id, &guard).unwrap();
+        assert_eq!(after_clear.imported, 0);
+        assert_eq!(after_clear.exported, 0);
+        assert!(store.list_items(tab.id, 20).unwrap().is_empty());
+
+        // Re-copying previously deleted content lifts its tombstone and syncs normally again.
+        store
+            .insert_or_bump(tab.id, &ClipboardContent::from_text("alpha snippet"))
+            .unwrap();
+        let after_recopy = sync_tab_with_folder(&store, tab.id, &guard).unwrap();
+        assert_eq!(after_recopy.exported, 1);
+        assert!(exported_a.is_file());
+
+        // Modifying external.txt on disk produces a new hash and imports cleanly.
+        std::fs::write(&external_path, "updated user disk content").unwrap();
+        let after_edit = sync_tab_with_folder(&store, tab.id, &guard).unwrap();
+        assert_eq!(after_edit.imported, 1);
+        assert_eq!(store.list_items(tab.id, 20).unwrap().len(), 2);
     }
 }

@@ -114,8 +114,10 @@ fn main() -> Result<()> {
     };
 
     let boot_cell = std::cell::RefCell::new(Some(boot_data));
+    let system_font = ui::font::resolve_system_font();
 
     iced::daemon(SecopyApp::title, SecopyApp::update, SecopyApp::view)
+        .default_font(system_font)
         .subscription(SecopyApp::subscription)
         .theme(SecopyApp::theme)
         .run_with(move || {
