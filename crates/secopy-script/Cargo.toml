@@ -1,0 +1,22 @@
+[package]
+name = "secopy-script"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Sandboxed Rhai scripting and automation rule engine for Secopy"
+
+[dependencies]
+rhai.workspace = true
+secopy-core.workspace = true
+secopy-storage.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

@@ -62,6 +62,34 @@ pub enum IpcCommand {
         name: Option<String>,
         encrypted: bool,
     },
+    /// Pin or unpin an item by index.
+    Pin {
+        index: usize,
+        tab: Option<String>,
+        pinned: bool,
+    },
+    /// Add or remove a tag on an item by index.
+    Tag {
+        index: usize,
+        tab: Option<String>,
+        tag: String,
+        remove: bool,
+    },
+    /// Set or clear a note on an item by index.
+    Note {
+        index: usize,
+        tab: Option<String>,
+        note: Option<String>,
+    },
+    /// Sync a tab with its configured folder (optionally setting the folder first).
+    Sync {
+        tab: Option<String>,
+        dir: Option<String>,
+    },
+    /// Evaluate a Rhai script expression against Secopy storage.
+    Eval {
+        script: String,
+    },
 }
 
 /// Structured response returned by the Secopy daemon to an IPC client.

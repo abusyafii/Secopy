@@ -7,6 +7,8 @@ use crate::{ClipboardItem, ContentKind};
 pub struct ItemFilter {
     pub query: String,
     pub kind: Option<ContentKind>,
+    pub only_pinned: bool,
+    pub tag: Option<String>,
 }
 
 impl ItemFilter {
@@ -15,6 +17,8 @@ impl ItemFilter {
         Self {
             query: query.into(),
             kind: None,
+            only_pinned: false,
+            tag: None,
         }
     }
 
@@ -25,16 +29,43 @@ impl ItemFilter {
     }
 
     #[must_use]
+    pub fn with_pinned_only(mut self, only_pinned: bool) -> Self {
+        self.only_pinned = only_pinned;
+        self
+    }
+
+    #[must_use]
+    pub fn with_tag(mut self, tag: Option<String>) -> Self {
+        self.tag = tag;
+        self
+    }
+
+    #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.query.trim().is_empty() && self.kind.is_none()
+        self.query.trim().is_empty()
+            && self.kind.is_none()
+            && !self.only_pinned
+            && self.tag.is_none()
     }
 
     /// Returns true if the item matches all whitespace-separated query tokens (case-insensitive)
-    /// and the optional `ContentKind` filter.
+    /// across preview, text, MIME types, tags, and notes, plus optional kind/pin/tag filters.
     #[must_use]
     pub fn matches(&self, item: &ClipboardItem) -> bool {
+        if self.only_pinned && !item.is_pinned {
+            return false;
+        }
         if let Some(required_kind) = self.kind {
             if item.kind != required_kind {
+                return false;
+            }
+        }
+        if let Some(required_tag) = &self.tag {
+            if !item
+                .tags
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case(required_tag))
+            {
                 return false;
             }
         }
@@ -48,6 +79,14 @@ impl ItemFilter {
         if let Some(full_text) = item.primary_text() {
             haystack.push(' ');
             haystack.push_str(&full_text.to_lowercase());
+        }
+        if let Some(note) = &item.note {
+            haystack.push(' ');
+            haystack.push_str(&note.to_lowercase());
+        }
+        for tag in &item.tags {
+            haystack.push(' ');
+            haystack.push_str(&tag.to_lowercase());
         }
         for mime in item.formats.keys() {
             haystack.push(' ');
@@ -78,6 +117,9 @@ mod tests {
             preview_text: content.preview_text(200),
             byte_size: content.total_bytes(),
             formats: content.formats,
+            is_pinned: true,
+            tags: vec!["work".to_string(), "rust".to_string()],
+            note: Some("important snippet".to_string()),
             is_sensitive: false,
             expires_at: None,
             is_encrypted: false,
@@ -87,15 +129,18 @@ mod tests {
     }
 
     #[test]
-    fn matches_multi_token_case_insensitive() {
+    fn matches_multi_token_case_insensitive_tags_notes_and_pin() {
         let item = sample_item("Rust Clipboard Manager Secopy");
         assert!(ItemFilter::new("secopy rust").matches(&item));
+        assert!(ItemFilter::new("important snippet").matches(&item));
         assert!(!ItemFilter::new("secopy python").matches(&item));
         assert!(ItemFilter::new("rust")
             .with_kind(Some(ContentKind::Text))
+            .with_pinned_only(true)
+            .with_tag(Some("WORK".to_string()))
             .matches(&item));
-        assert!(!ItemFilter::new("rust")
-            .with_kind(Some(ContentKind::Image))
+        assert!(!ItemFilter::new("")
+            .with_tag(Some("personal".to_string()))
             .matches(&item));
     }
 }

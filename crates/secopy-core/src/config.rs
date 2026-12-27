@@ -171,6 +171,7 @@ impl AppPaths {
 
     pub fn ensure_dirs(&self) -> Result<()> {
         fs::create_dir_all(&self.config_dir)?;
+        fs::create_dir_all(self.scripts_dir())?;
         fs::create_dir_all(&self.data_dir)?;
         fs::create_dir_all(&self.state_dir)?;
         fs::create_dir_all(self.blobs_dir())?;
@@ -195,6 +196,11 @@ impl AppPaths {
     #[must_use]
     pub fn ipc_socket_path(&self) -> PathBuf {
         self.runtime_dir.join("secopy.sock")
+    }
+
+    #[must_use]
+    pub fn scripts_dir(&self) -> PathBuf {
+        self.config_dir.join("scripts")
     }
 }
 

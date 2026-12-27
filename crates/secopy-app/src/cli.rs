@@ -82,6 +82,59 @@ pub enum CliCommand {
         #[arg(short, long)]
         encrypted: bool,
     },
+    /// Pin an item so it stays at the top and is protected from eviction
+    Pin {
+        #[arg(default_value_t = 0)]
+        index: usize,
+        #[arg(short, long)]
+        tab: Option<String>,
+    },
+    /// Unpin a pinned item
+    Unpin {
+        #[arg(default_value_t = 0)]
+        index: usize,
+        #[arg(short, long)]
+        tab: Option<String>,
+    },
+    /// Attach a tag to an item
+    Tag {
+        /// Tag label (e.g. "work" or "#work")
+        tag: String,
+        #[arg(short, long, default_value_t = 0)]
+        index: usize,
+        #[arg(short, long)]
+        tab: Option<String>,
+    },
+    /// Remove a tag from an item
+    Untag {
+        /// Tag label to remove
+        tag: String,
+        #[arg(short, long, default_value_t = 0)]
+        index: usize,
+        #[arg(short, long)]
+        tab: Option<String>,
+    },
+    /// Set or clear a note on an item (omit text to clear)
+    Note {
+        /// Note content (omit to clear existing note)
+        text: Option<String>,
+        #[arg(short, long, default_value_t = 0)]
+        index: usize,
+        #[arg(short, long)]
+        tab: Option<String>,
+    },
+    /// Synchronize a non-encrypted tab bidirectionally with a folder
+    Sync {
+        /// Optional directory path to bind to the tab before syncing
+        dir: Option<String>,
+        #[arg(short, long)]
+        tab: Option<String>,
+    },
+    /// Evaluate a sandboxed Rhai expression against Secopy history
+    Eval {
+        /// Rhai script expression (e.g. `read(0).to_upper()`)
+        script: String,
+    },
 }
 
 impl CliCommand {
@@ -128,6 +181,35 @@ impl CliCommand {
             }
             Self::List { tab, limit } => IpcCommand::List { tab, limit },
             Self::Tab { name, encrypted } => IpcCommand::Tab { name, encrypted },
+            Self::Pin { index, tab } => IpcCommand::Pin {
+                index,
+                tab,
+                pinned: true,
+            },
+            Self::Unpin { index, tab } => IpcCommand::Pin {
+                index,
+                tab,
+                pinned: false,
+            },
+            Self::Tag { tag, index, tab } => IpcCommand::Tag {
+                index,
+                tab,
+                tag,
+                remove: false,
+            },
+            Self::Untag { tag, index, tab } => IpcCommand::Tag {
+                index,
+                tab,
+                tag,
+                remove: true,
+            },
+            Self::Note { text, index, tab } => IpcCommand::Note {
+                index,
+                tab,
+                note: text,
+            },
+            Self::Sync { dir, tab } => IpcCommand::Sync { tab, dir },
+            Self::Eval { script } => IpcCommand::Eval { script },
         })
     }
 }

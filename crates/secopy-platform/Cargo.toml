@@ -6,7 +6,7 @@ rust-version.workspace = true
 license.workspace = true
 authors.workspace = true
 repository.workspace = true
-description = "Cross-platform OS integration traits and Linux (Wayland/GNOME/X11) backends for Secopy"
+description = "Cross-platform OS integration traits and Linux/Windows/macOS backends for Secopy"
 
 [dependencies]
 secopy-core.workspace = true
@@ -20,6 +20,10 @@ ksni.workspace = true
 wl-clipboard-rs.workspace = true
 x11rb.workspace = true
 zbus.workspace = true
+
+[target.'cfg(any(target_os = "windows", target_os = "macos"))'.dependencies]
+arboard.workspace = true
+image.workspace = true
 
 [lints]
 workspace = true

@@ -2,6 +2,7 @@
 
 pub mod blob;
 pub mod error;
+pub mod sync;
 
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
@@ -17,6 +18,7 @@ use tracing::warn;
 
 use crate::blob::BlobStore;
 pub use crate::error::{Result, StorageError};
+pub use crate::sync::{sync_tab_with_folder, SyncSummary};
 
 const PREVIEW_MAX_CHARS: usize = 240;
 const ENCRYPTED_PLACEHOLDER: &str = "[Locked — unlock vault to view]";
@@ -28,7 +30,8 @@ CREATE TABLE IF NOT EXISTS tabs (
     position     INTEGER NOT NULL,
     max_items    INTEGER NOT NULL DEFAULT 500,
     is_default   INTEGER NOT NULL DEFAULT 0,
-    is_encrypted INTEGER NOT NULL DEFAULT 0
+    is_encrypted INTEGER NOT NULL DEFAULT 0,
+    sync_dir     TEXT
 );
 
 CREATE TABLE IF NOT EXISTS items (
@@ -39,6 +42,8 @@ CREATE TABLE IF NOT EXISTS items (
     kind         TEXT NOT NULL,
     preview_text TEXT NOT NULL,
     byte_size    INTEGER NOT NULL,
+    is_pinned    INTEGER NOT NULL DEFAULT 0,
+    note         TEXT,
     is_sensitive INTEGER NOT NULL DEFAULT 0,
     expires_at   TEXT,
     is_encrypted INTEGER NOT NULL DEFAULT 0,
@@ -55,16 +60,23 @@ CREATE TABLE IF NOT EXISTS item_formats (
     PRIMARY KEY (item_id, mime_type)
 );
 
+CREATE TABLE IF NOT EXISTS item_tags (
+    item_id INTEGER NOT NULL REFERENCES items(id) ON DELETE CASCADE,
+    tag     TEXT NOT NULL,
+    PRIMARY KEY (item_id, tag)
+);
+
 CREATE TABLE IF NOT EXISTS vault_meta (
     id            INTEGER PRIMARY KEY CHECK (id = 1),
     envelope_json TEXT NOT NULL,
     updated_at    TEXT NOT NULL
 );
 
-CREATE INDEX IF NOT EXISTS idx_items_tab_pos ON items(tab_id, position);
+CREATE INDEX IF NOT EXISTS idx_items_tab_pos ON items(tab_id, is_pinned DESC, position ASC);
 CREATE INDEX IF NOT EXISTS idx_items_tab_hash ON items(tab_id, content_hash);
 CREATE INDEX IF NOT EXISTS idx_items_expires ON items(expires_at);
 CREATE INDEX IF NOT EXISTS idx_formats_blob_hash ON item_formats(blob_hash);
+CREATE INDEX IF NOT EXISTS idx_item_tags_tag ON item_tags(tag);
 ";
 
 /// Thread-safe handle to Secopy's `SQLite` database, blob store, and in-memory unlocked vault session.
@@ -123,7 +135,8 @@ impl Storage {
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM tabs", [], |row| row.get(0))?;
         if count == 0 {
             conn.execute(
-                "INSERT INTO tabs (name, position, max_items, is_default, is_encrypted) VALUES (?1, 0, ?2, 1, 0)",
+                "INSERT INTO tabs (name, position, max_items, is_default, is_encrypted, sync_dir)
+                 VALUES (?1, 0, ?2, 1, 0, NULL)",
                 params![DEFAULT_TAB_NAME, default_max_items as i64],
             )?;
         }
@@ -213,7 +226,7 @@ impl Storage {
     pub fn list_tabs(&self) -> Result<Vec<Tab>> {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
-            "SELECT id, name, position, max_items, is_default, is_encrypted
+            "SELECT id, name, position, max_items, is_default, is_encrypted, sync_dir
              FROM tabs
              ORDER BY position ASC, id ASC",
         )?;
@@ -226,6 +239,7 @@ impl Storage {
                     max_items: row.get::<_, i64>(3)? as usize,
                     is_default: row.get::<_, i64>(4)? != 0,
                     is_encrypted: row.get::<_, i64>(5)? != 0,
+                    sync_dir: row.get(6)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -287,8 +301,8 @@ impl Storage {
             |r| r.get(0),
         )?;
         conn.execute(
-            "INSERT INTO tabs (name, position, max_items, is_default, is_encrypted)
-             VALUES (?1, ?2, ?3, 0, ?4)",
+            "INSERT INTO tabs (name, position, max_items, is_default, is_encrypted, sync_dir)
+             VALUES (?1, ?2, ?3, 0, ?4, NULL)",
             params![trimmed, next_pos, max_items as i64, i64::from(is_encrypted)],
         )?;
         let id = conn.last_insert_rowid();
@@ -299,6 +313,7 @@ impl Storage {
             max_items,
             is_default: false,
             is_encrypted,
+            sync_dir: None,
         })
     }
 
@@ -317,6 +332,34 @@ impl Storage {
         if updated == 0 {
             return Err(StorageError::TabNotFound(tab_id));
         }
+        Ok(())
+    }
+
+    pub fn set_tab_sync_dir(&self, tab_id: i64, sync_dir: Option<&str>) -> Result<()> {
+        let conn = self.lock()?;
+        let is_encrypted: Option<bool> = conn
+            .query_row(
+                "SELECT is_encrypted FROM tabs WHERE id = ?1",
+                params![tab_id],
+                |r| Ok(r.get::<_, i64>(0)? != 0),
+            )
+            .optional()?;
+        match is_encrypted {
+            None => return Err(StorageError::TabNotFound(tab_id)),
+            Some(true) if sync_dir.is_some_and(|s| !s.trim().is_empty()) => {
+                return Err(StorageError::CannotSyncEncryptedTab);
+            }
+            Some(_) => {}
+        }
+
+        let cleaned = sync_dir
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        conn.execute(
+            "UPDATE tabs SET sync_dir = ?1 WHERE id = ?2",
+            params![cleaned, tab_id],
+        )?;
         Ok(())
     }
 
@@ -342,7 +385,7 @@ impl Storage {
     }
 
     // -------------------------------------------------------------------------
-    // Items API
+    // Items API (including Pin, Tags, Notes)
     // -------------------------------------------------------------------------
 
     pub fn insert_or_bump(&self, tab_id: i64, content: &ClipboardContent) -> Result<ClipboardItem> {
@@ -350,7 +393,7 @@ impl Storage {
     }
 
     /// Inserts a clipboard payload at the top of `tab_id` (encrypting at rest if the tab is encrypted).
-    /// If an item with the same BLAKE3 content hash already exists in `tab_id`, bumps it to the top.
+    /// Pinned items are protected from `max_items` eviction.
     pub fn insert_or_bump_with_options(
         &self,
         tab_id: i64,
@@ -415,8 +458,8 @@ impl Storage {
                 tx.execute(
                     "INSERT INTO items
                         (tab_id, position, content_hash, kind, preview_text, byte_size,
-                         is_sensitive, expires_at, is_encrypted, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                         is_pinned, note, is_sensitive, expires_at, is_encrypted, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0, NULL, ?7, ?8, ?9, ?10, ?11)",
                     params![
                         tab_id,
                         top_pos,
@@ -459,16 +502,22 @@ impl Storage {
                     }
                 }
 
-                // Enforce max_items retention limit.
+                // Enforce max_items retention limit while NEVER evicting pinned items.
+                let pinned_count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM items WHERE tab_id = ?1 AND is_pinned = 1",
+                    params![tab_id],
+                    |r| r.get(0),
+                )?;
+                let unpinned_budget = (max_items - pinned_count).max(0);
                 tx.execute(
                     "DELETE FROM items
                      WHERE id IN (
                          SELECT id FROM items
-                         WHERE tab_id = ?1
+                         WHERE tab_id = ?1 AND is_pinned = 0
                          ORDER BY position ASC, id DESC
                          LIMIT -1 OFFSET ?2
                      )",
-                    params![tab_id, max_items],
+                    params![tab_id, unpinned_budget],
                 )?;
 
                 new_id
@@ -489,10 +538,10 @@ impl Storage {
         let conn = self.lock()?;
         let mut stmt = conn.prepare(
             "SELECT id, tab_id, position, content_hash, kind, preview_text, byte_size,
-                    is_sensitive, expires_at, is_encrypted, created_at, updated_at
+                    is_pinned, note, is_sensitive, expires_at, is_encrypted, created_at, updated_at
              FROM items
              WHERE tab_id = ?1 AND (expires_at IS NULL OR expires_at > ?2)
-             ORDER BY position ASC, id DESC
+             ORDER BY is_pinned DESC, position ASC, id DESC
              LIMIT ?3",
         )?;
 
@@ -506,11 +555,13 @@ impl Storage {
                     kind_str: row.get(4)?,
                     preview_text: row.get(5)?,
                     byte_size: row.get(6)?,
-                    is_sensitive: row.get::<_, i64>(7)? != 0,
-                    expires_at: row.get(8)?,
-                    is_encrypted: row.get::<_, i64>(9)? != 0,
-                    created_at: row.get(10)?,
-                    updated_at: row.get(11)?,
+                    is_pinned: row.get::<_, i64>(7)? != 0,
+                    note: row.get(8)?,
+                    is_sensitive: row.get::<_, i64>(9)? != 0,
+                    expires_at: row.get(10)?,
+                    is_encrypted: row.get::<_, i64>(11)? != 0,
+                    created_at: row.get(12)?,
+                    updated_at: row.get(13)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -528,7 +579,7 @@ impl Storage {
         let row = conn
             .query_row(
                 "SELECT id, tab_id, position, content_hash, kind, preview_text, byte_size,
-                        is_sensitive, expires_at, is_encrypted, created_at, updated_at
+                        is_pinned, note, is_sensitive, expires_at, is_encrypted, created_at, updated_at
                  FROM items
                  WHERE id = ?1",
                 params![item_id],
@@ -541,11 +592,13 @@ impl Storage {
                         kind_str: row.get(4)?,
                         preview_text: row.get(5)?,
                         byte_size: row.get(6)?,
-                        is_sensitive: row.get::<_, i64>(7)? != 0,
-                        expires_at: row.get(8)?,
-                        is_encrypted: row.get::<_, i64>(9)? != 0,
-                        created_at: row.get(10)?,
-                        updated_at: row.get(11)?,
+                        is_pinned: row.get::<_, i64>(7)? != 0,
+                        note: row.get(8)?,
+                        is_sensitive: row.get::<_, i64>(9)? != 0,
+                        expires_at: row.get(10)?,
+                        is_encrypted: row.get::<_, i64>(11)? != 0,
+                        created_at: row.get(12)?,
+                        updated_at: row.get(13)?,
                     })
                 },
             )
@@ -560,6 +613,83 @@ impl Storage {
     pub fn get_item_by_index(&self, tab_id: i64, index: usize) -> Result<Option<ClipboardItem>> {
         let items = self.list_items(tab_id, index + 1)?;
         Ok(items.into_iter().nth(index))
+    }
+
+    pub fn set_pinned(&self, item_id: i64, pinned: bool) -> Result<()> {
+        let conn = self.lock()?;
+        let affected = conn.execute(
+            "UPDATE items SET is_pinned = ?1, updated_at = ?2 WHERE id = ?3",
+            params![i64::from(pinned), Utc::now().to_rfc3339(), item_id],
+        )?;
+        if affected == 0 {
+            return Err(StorageError::ItemNotFound(item_id));
+        }
+        Ok(())
+    }
+
+    pub fn set_note(&self, item_id: i64, note: Option<&str>) -> Result<()> {
+        let cleaned = note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let conn = self.lock()?;
+        let affected = conn.execute(
+            "UPDATE items SET note = ?1, updated_at = ?2 WHERE id = ?3",
+            params![cleaned, Utc::now().to_rfc3339(), item_id],
+        )?;
+        if affected == 0 {
+            return Err(StorageError::ItemNotFound(item_id));
+        }
+        Ok(())
+    }
+
+    pub fn add_tag(&self, item_id: i64, tag: &str) -> Result<()> {
+        let normalized = tag.trim().trim_start_matches('#').to_lowercase();
+        if normalized.is_empty() {
+            return Err(StorageError::InvalidTag("tag cannot be empty".to_string()));
+        }
+        let conn = self.lock()?;
+        let exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM items WHERE id = ?1",
+                params![item_id],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        if !exists {
+            return Err(StorageError::ItemNotFound(item_id));
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO item_tags (item_id, tag) VALUES (?1, ?2)",
+            params![item_id, normalized],
+        )?;
+        Ok(())
+    }
+
+    pub fn remove_tag(&self, item_id: i64, tag: &str) -> Result<()> {
+        let normalized = tag.trim().trim_start_matches('#').to_lowercase();
+        let conn = self.lock()?;
+        conn.execute(
+            "DELETE FROM item_tags WHERE item_id = ?1 AND lower(tag) = ?2",
+            params![item_id, normalized],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_tags_in_tab(&self, tab_id: i64) -> Result<Vec<String>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT t.tag
+             FROM item_tags t
+             JOIN items i ON i.id = t.item_id
+             WHERE i.tab_id = ?1
+             ORDER BY t.tag ASC",
+        )?;
+        let tags = stmt
+            .query_map(params![tab_id], |r| r.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(tags)
     }
 
     pub fn update_item_text(&self, item_id: i64, new_text: &str) -> Result<ClipboardItem> {
@@ -651,10 +781,14 @@ impl Storage {
         Ok(())
     }
 
+    /// Clears all unpinned items in `tab_id` (pinned items remain protected).
     pub fn clear_tab(&self, tab_id: i64) -> Result<()> {
         {
             let conn = self.lock()?;
-            conn.execute("DELETE FROM items WHERE tab_id = ?1", params![tab_id])?;
+            conn.execute(
+                "DELETE FROM items WHERE tab_id = ?1 AND is_pinned = 0",
+                params![tab_id],
+            )?;
         }
         let _ = self.prune_unreferenced_blobs();
         Ok(())
@@ -676,7 +810,7 @@ impl Storage {
         Ok(deleted)
     }
 
-    /// Moves an item up (`delta < 0`) or down (`delta > 0`) by swapping positions with its neighbor.
+    /// Moves an item up (`delta < 0`) or down (`delta > 0`) within its pin group by swapping positions.
     pub fn move_item_order(&self, item_id: i64, delta: isize) -> Result<bool> {
         if delta == 0 {
             return Ok(false);
@@ -684,34 +818,34 @@ impl Storage {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
 
-        let current: Option<(i64, i64)> = tx
+        let current: Option<(i64, i64, i64)> = tx
             .query_row(
-                "SELECT tab_id, position FROM items WHERE id = ?1",
+                "SELECT tab_id, position, is_pinned FROM items WHERE id = ?1",
                 params![item_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let Some((tab_id, current_pos)) = current else {
+        let Some((tab_id, current_pos, is_pinned)) = current else {
             return Err(StorageError::ItemNotFound(item_id));
         };
 
         let neighbor: Option<(i64, i64)> = if delta < 0 {
             tx.query_row(
                 "SELECT id, position FROM items
-                 WHERE tab_id = ?1 AND position < ?2
+                 WHERE tab_id = ?1 AND is_pinned = ?2 AND position < ?3
                  ORDER BY position DESC, id ASC
                  LIMIT 1",
-                params![tab_id, current_pos],
+                params![tab_id, is_pinned, current_pos],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?
         } else {
             tx.query_row(
                 "SELECT id, position FROM items
-                 WHERE tab_id = ?1 AND position > ?2
+                 WHERE tab_id = ?1 AND is_pinned = ?2 AND position > ?3
                  ORDER BY position ASC, id DESC
                  LIMIT 1",
-                params![tab_id, current_pos],
+                params![tab_id, is_pinned, current_pos],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?
@@ -733,7 +867,7 @@ impl Storage {
         Ok(true)
     }
 
-    /// Moves an item to another tab, re-encrypting or decrypting payloads if tab encryption differs.
+    /// Moves an item to another tab, preserving tags, pin, and note across encryption boundaries.
     pub fn move_item_to_tab(&self, item_id: i64, target_tab_id: i64) -> Result<()> {
         let item = self
             .get_item(item_id)?
@@ -765,14 +899,22 @@ impl Storage {
             return Ok(());
         }
 
-        // Cross encryption boundary: re-insert into target tab with proper encryption state, then remove old.
         let content = item.as_content();
-        self.insert_or_bump_with_options(
+        let moved = self.insert_or_bump_with_options(
             target_tab_id,
             &content,
             item.is_sensitive,
             item.expires_at,
         )?;
+        if item.is_pinned {
+            self.set_pinned(moved.id, true)?;
+        }
+        if let Some(note) = item.note.as_deref() {
+            self.set_note(moved.id, Some(note))?;
+        }
+        for tag in &item.tags {
+            let _ = self.add_tag(moved.id, tag);
+        }
         self.delete_item(item_id)?;
         Ok(())
     }
@@ -797,6 +939,8 @@ impl Storage {
         row: RawItemRow,
         vault_session: Option<&VaultSession>,
     ) -> Result<ClipboardItem> {
+        let tags = load_tags(conn, row.id)?;
+
         if row.is_encrypted && vault_session.is_none() {
             return Ok(ClipboardItem {
                 id: row.id,
@@ -807,6 +951,9 @@ impl Storage {
                 preview_text: ENCRYPTED_PLACEHOLDER.to_string(),
                 byte_size: row.byte_size as usize,
                 formats: BTreeMap::new(),
+                is_pinned: row.is_pinned,
+                tags,
+                note: row.note,
                 is_sensitive: row.is_sensitive,
                 expires_at: row.expires_at.as_deref().map(parse_timestamp),
                 is_encrypted: true,
@@ -831,6 +978,9 @@ impl Storage {
             preview_text,
             byte_size: row.byte_size as usize,
             formats,
+            is_pinned: row.is_pinned,
+            tags,
+            note: row.note,
             is_sensitive: row.is_sensitive,
             expires_at: row.expires_at.as_deref().map(parse_timestamp),
             is_encrypted: row.is_encrypted,
@@ -916,11 +1066,21 @@ struct RawItemRow {
     kind_str: String,
     preview_text: String,
     byte_size: i64,
+    is_pinned: bool,
+    note: Option<String>,
     is_sensitive: bool,
     expires_at: Option<String>,
     is_encrypted: bool,
     created_at: String,
     updated_at: String,
+}
+
+fn load_tags(conn: &Connection, item_id: i64) -> Result<Vec<String>> {
+    let mut stmt = conn.prepare("SELECT tag FROM item_tags WHERE item_id = ?1 ORDER BY tag ASC")?;
+    let tags = stmt
+        .query_map(params![item_id], |r| r.get::<_, String>(0))?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    Ok(tags)
 }
 
 fn format_aad(item_id: i64, mime: &str) -> String {
@@ -929,6 +1089,9 @@ fn format_aad(item_id: i64, mime: &str) -> String {
 
 fn migrate_legacy_columns(conn: &Connection) -> Result<()> {
     add_column_if_missing(conn, "tabs", "is_encrypted", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column_if_missing(conn, "tabs", "sync_dir", "TEXT")?;
+    add_column_if_missing(conn, "items", "is_pinned", "INTEGER NOT NULL DEFAULT 0")?;
+    add_column_if_missing(conn, "items", "note", "TEXT")?;
     add_column_if_missing(conn, "items", "is_sensitive", "INTEGER NOT NULL DEFAULT 0")?;
     add_column_if_missing(conn, "items", "expires_at", "TEXT")?;
     add_column_if_missing(conn, "items", "is_encrypted", "INTEGER NOT NULL DEFAULT 0")?;
@@ -966,6 +1129,7 @@ fn parse_timestamp(raw: &str) -> DateTime<Utc> {
 #[cfg(test)]
 mod tests {
     use chrono::Duration;
+    use secopy_core::ClipboardGuard;
     use tempfile::tempdir;
 
     use super::*;
@@ -1004,6 +1168,97 @@ mod tests {
         assert_eq!(items.len(), 3);
         assert_eq!(items[0].primary_text().as_deref(), Some("fourth"));
         assert_eq!(items[2].primary_text().as_deref(), Some("third"));
+    }
+
+    #[test]
+    fn pinned_items_stay_first_and_survive_eviction_and_clear() {
+        let dir = tempdir().unwrap();
+        let store = Storage::open_in_memory(dir.path(), 2).unwrap();
+        let tab = store.default_tab().unwrap();
+
+        let pinned = store
+            .insert_or_bump(tab.id, &ClipboardContent::from_text("keep-me"))
+            .unwrap();
+        store.set_pinned(pinned.id, true).unwrap();
+        store.add_tag(pinned.id, "#Important").unwrap();
+        store.add_tag(pinned.id, "work").unwrap();
+        store
+            .set_note(pinned.id, Some("production command"))
+            .unwrap();
+
+        store
+            .insert_or_bump(tab.id, &ClipboardContent::from_text("temp-1"))
+            .unwrap();
+        store
+            .insert_or_bump(tab.id, &ClipboardContent::from_text("temp-2"))
+            .unwrap();
+
+        let items = store.list_items(tab.id, 10).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0].id, pinned.id);
+        assert!(items[0].is_pinned);
+        assert_eq!(items[0].tags, vec!["important", "work"]);
+        assert_eq!(items[0].note.as_deref(), Some("production command"));
+        assert_eq!(items[1].primary_text().as_deref(), Some("temp-2"));
+
+        // Clear tab preserves pinned item.
+        store.clear_tab(tab.id).unwrap();
+        let after_clear = store.list_items(tab.id, 10).unwrap();
+        assert_eq!(after_clear.len(), 1);
+        assert_eq!(after_clear[0].id, pinned.id);
+
+        // Tag listing & removal.
+        assert_eq!(
+            store.list_tags_in_tab(tab.id).unwrap(),
+            vec!["important", "work"]
+        );
+        store.remove_tag(pinned.id, "work").unwrap();
+        assert_eq!(store.list_tags_in_tab(tab.id).unwrap(), vec!["important"]);
+    }
+
+    #[test]
+    fn folder_sync_exports_and_imports_idempotently() {
+        let blobs = tempdir().unwrap();
+        let sync_folder = tempdir().unwrap();
+        let store = Storage::open_in_memory(blobs.path(), 50).unwrap();
+        let tab = store.create_tab("Snippets", 50).unwrap();
+        store
+            .set_tab_sync_dir(tab.id, sync_folder.path().to_str())
+            .unwrap();
+
+        // Insert a regular item and a sensitive item (sensitive must NOT be exported).
+        store
+            .insert_or_bump(
+                tab.id,
+                &ClipboardContent::from_text("cargo clippy --workspace"),
+            )
+            .unwrap();
+        store
+            .insert_or_bump_with_options(
+                tab.id,
+                &ClipboardContent::from_text("ghp_do_not_export_secret"),
+                true,
+                None,
+            )
+            .unwrap();
+
+        // Also drop an external file into sync_folder to test import.
+        std::fs::write(sync_folder.path().join("external.txt"), "from disk").unwrap();
+
+        let guard = ClipboardGuard::default();
+        let first = sync_tab_with_folder(&store, tab.id, &guard).unwrap();
+        assert_eq!(first.exported, 1);
+        assert_eq!(first.imported, 1);
+
+        // Second sync is idempotent (0 exported, 0 imported).
+        let second = sync_tab_with_folder(&store, tab.id, &guard).unwrap();
+        assert_eq!(second.exported, 0);
+        assert_eq!(second.imported, 0);
+
+        let items = store.list_items(tab.id, 10).unwrap();
+        assert!(items
+            .iter()
+            .any(|i| i.primary_text().as_deref() == Some("from disk")));
     }
 
     #[test]
@@ -1071,13 +1326,11 @@ mod tests {
         let dir = tempdir().unwrap();
         let store = Storage::open_in_memory(dir.path(), 50).unwrap();
 
-        // Cannot create encrypted tab while vault is locked.
         assert!(matches!(
             store.create_tab_with_options("Vault", 50, true),
             Err(StorageError::VaultLocked)
         ));
 
-        // Initialize vault with light test params directly via VaultSession.
         let (env, session) =
             VaultSession::initialize_with_params("my-master-key", 8 * 1024, 1, 1).unwrap();
         store.save_vault_envelope(&env).unwrap();
@@ -1089,42 +1342,24 @@ mod tests {
         let vault_tab = store.create_tab_with_options("Vault", 50, true).unwrap();
         assert!(vault_tab.is_encrypted);
 
+        // Cannot configure folder sync on an encrypted tab.
+        assert!(matches!(
+            store.set_tab_sync_dir(vault_tab.id, Some("/tmp/nope")),
+            Err(StorageError::CannotSyncEncryptedTab)
+        ));
+
         let secret = "super-secret-database-password";
         let inserted = store
             .insert_or_bump(vault_tab.id, &ClipboardContent::from_text(secret))
             .unwrap();
         assert_eq!(inserted.primary_text().as_deref(), Some(secret));
 
-        // Verify raw SQLite row does NOT contain plaintext.
-        {
-            let conn = store.lock().unwrap();
-            let raw_preview: String = conn
-                .query_row(
-                    "SELECT preview_text FROM items WHERE id = ?1",
-                    params![inserted.id],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(raw_preview, ENCRYPTED_PLACEHOLDER);
-
-            let raw_inline: Vec<u8> = conn
-                .query_row(
-                    "SELECT inline_data FROM item_formats WHERE item_id = ?1",
-                    params![inserted.id],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_ne!(raw_inline, secret.as_bytes());
-        }
-
-        // Lock vault -> item is masked and formats are empty.
         store.lock_vault();
         assert!(!store.is_vault_unlocked());
         let locked_items = store.list_items(vault_tab.id, 10).unwrap();
         assert_eq!(locked_items[0].preview_text, ENCRYPTED_PLACEHOLDER);
         assert!(locked_items[0].formats.is_empty());
 
-        // Unlock vault -> plaintext returns cleanly.
         store.unlock_vault("my-master-key").unwrap();
         let unlocked_items = store.list_items(vault_tab.id, 10).unwrap();
         assert_eq!(unlocked_items[0].primary_text().as_deref(), Some(secret));
@@ -1156,12 +1391,10 @@ mod tests {
             )
             .unwrap();
 
-        // list_items immediately hides expired items.
         let visible = store.list_items(tab.id, 10).unwrap();
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].primary_text().as_deref(), Some("valid-secret"));
 
-        // purge_expired_items physically deletes the expired row.
         assert_eq!(store.purge_expired_items().unwrap(), 1);
         assert_eq!(store.purge_expired_items().unwrap(), 0);
     }

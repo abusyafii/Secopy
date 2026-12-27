@@ -10,7 +10,8 @@ use clap::Parser;
 use secopy_core::{AppConfig, AppPaths, ClipboardContent};
 use secopy_crypto::{KeyringStore, SensitiveDetector};
 use secopy_ipc::{IpcCommand, IpcError};
-use secopy_storage::Storage;
+use secopy_script::ScriptEngine;
+use secopy_storage::{sync_tab_with_folder, Storage};
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
@@ -45,15 +46,16 @@ fn main() -> Result<()> {
                 anyhow::bail!("{}", resp.message);
             }
             if let Some(data) = resp.data {
-                print!("{data}");
-                if !data.ends_with('\n') {
-                    println!();
+                if !data.is_empty() {
+                    print!("{data}");
+                    if !data.ends_with('\n') {
+                        println!();
+                    }
                 }
             }
             return Ok(());
         }
 
-        // Daemon not running: allow offline storage operations (`read`, `add`, `list`, `tab`).
         return handle_offline_cli(&paths, ipc_cmd);
     }
 
@@ -79,7 +81,6 @@ fn main() -> Result<()> {
         config.max_items_per_tab,
     )?;
 
-    // Purge any expired items from prior sessions and attempt keyring auto-unlock if configured.
     let _ = storage.purge_expired_items();
     if config.use_os_keyring && storage.has_vault().unwrap_or(false) {
         if let Ok(Some(secret)) = KeyringStore::default().load_passphrase() {
@@ -92,6 +93,7 @@ fn main() -> Result<()> {
         }
     }
 
+    let script_engine = ScriptEngine::load_from_dir(&paths.scripts_dir());
     let platform_services =
         runtime.block_on(secopy_platform::init_platform(&config.toggle_shortcut));
     let clipboard = platform_services.clipboard.clone();
@@ -102,6 +104,7 @@ fn main() -> Result<()> {
         paths,
         config,
         storage,
+        script_engine,
         clipboard,
         tray,
         bridge,
@@ -193,7 +196,23 @@ fn handle_offline_cli(paths: &AppPaths, cmd: IpcCommand) -> Result<()> {
                 } else {
                     item.preview_text.replace('\n', " ")
                 };
-                println!("{i}: [{kind}] {preview}", kind = item.kind.badge_label());
+                let pin_prefix = if item.is_pinned { "[PIN] " } else { "" };
+                let tags_suffix = if item.tags.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " ({})",
+                        item.tags
+                            .iter()
+                            .map(|t| format!("#{t}"))
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    )
+                };
+                println!(
+                    "{i}: {pin_prefix}[{kind}] {preview}{tags_suffix}",
+                    kind = item.kind.badge_label()
+                );
             }
             Ok(())
         }
@@ -209,12 +228,77 @@ fn handle_offline_cli(paths: &AppPaths, cmd: IpcCommand) -> Result<()> {
                 println!("{tab_name}");
             } else {
                 for tab in storage.list_tabs()? {
+                    let mut flags = Vec::new();
                     if tab.is_encrypted {
-                        println!("{} [encrypted]", tab.name);
-                    } else {
+                        flags.push("encrypted".to_string());
+                    }
+                    if let Some(dir) = &tab.sync_dir {
+                        flags.push(format!("sync:{dir}"));
+                    }
+                    if flags.is_empty() {
                         println!("{}", tab.name);
+                    } else {
+                        println!("{} [{}]", tab.name, flags.join(", "));
                     }
                 }
+            }
+            Ok(())
+        }
+        IpcCommand::Pin { index, tab, pinned } => {
+            let target_tab = resolve_tab(&storage, tab.as_deref())?;
+            let item = storage
+                .get_item_by_index(target_tab.id, index)?
+                .ok_or_else(|| anyhow::anyhow!("no item at index {index}"))?;
+            storage.set_pinned(item.id, pinned)?;
+            Ok(())
+        }
+        IpcCommand::Tag {
+            index,
+            tab,
+            tag,
+            remove,
+        } => {
+            let target_tab = resolve_tab(&storage, tab.as_deref())?;
+            let item = storage
+                .get_item_by_index(target_tab.id, index)?
+                .ok_or_else(|| anyhow::anyhow!("no item at index {index}"))?;
+            if remove {
+                storage.remove_tag(item.id, &tag)?;
+            } else {
+                storage.add_tag(item.id, &tag)?;
+            }
+            Ok(())
+        }
+        IpcCommand::Note { index, tab, note } => {
+            let target_tab = resolve_tab(&storage, tab.as_deref())?;
+            let item = storage
+                .get_item_by_index(target_tab.id, index)?
+                .ok_or_else(|| anyhow::anyhow!("no item at index {index}"))?;
+            storage.set_note(item.id, note.as_deref())?;
+            Ok(())
+        }
+        IpcCommand::Sync { tab, dir } => {
+            let target_tab = resolve_tab(&storage, tab.as_deref())?;
+            if let Some(path) = dir {
+                storage.set_tab_sync_dir(target_tab.id, Some(&path))?;
+            }
+            let summary = sync_tab_with_folder(&storage, target_tab.id, &config.build_guard())?;
+            println!(
+                "synced '{}': {} exported, {} imported",
+                target_tab.name, summary.exported, summary.imported
+            );
+            Ok(())
+        }
+        IpcCommand::Eval { script } => {
+            let default_tab = storage.default_tab()?;
+            let out = ScriptEngine::eval_expression(
+                &script,
+                &storage,
+                default_tab.id,
+                config.max_items_per_tab,
+            )?;
+            if !out.is_empty() {
+                println!("{out}");
             }
             Ok(())
         }

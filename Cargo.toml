@@ -4,6 +4,7 @@ members = [
     "crates/secopy-core",
     "crates/secopy-crypto",
     "crates/secopy-storage",
+    "crates/secopy-script",
     "crates/secopy-platform",
     "crates/secopy-ipc",
     "crates/secopy-app",
@@ -21,6 +22,7 @@ description = "Secopy — Modern, secure, keyboard-first clipboard manager writt
 [workspace.dependencies]
 aes-gcm = "0.10"
 anyhow = "1"
+arboard = { version = "3", default-features = false, features = ["image-data"] }
 argon2 = "0.5"
 base64 = "0.22"
 blake3 = "1"
@@ -32,6 +34,7 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 keyring = { version = "3", default-features = false, features = ["async-secret-service", "crypto-rust", "apple-native", "windows-native"] }
 rand = "0.8"
 regex = "1"
+rhai = { version = "1", features = ["sync", "only_i64"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -54,6 +57,7 @@ zbus = { version = "5", default-features = false, features = ["tokio"] }
 secopy-core = { path = "crates/secopy-core" }
 secopy-crypto = { path = "crates/secopy-crypto" }
 secopy-storage = { path = "crates/secopy-storage" }
+secopy-script = { path = "crates/secopy-script" }
 secopy-platform = { path = "crates/secopy-platform" }
 secopy-ipc = { path = "crates/secopy-ipc" }
 

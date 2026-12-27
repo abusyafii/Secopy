@@ -22,6 +22,7 @@ secopy-core.workspace = true
 secopy-crypto.workspace = true
 secopy-ipc.workspace = true
 secopy-platform.workspace = true
+secopy-script.workspace = true
 secopy-storage.workspace = true
 tokio.workspace = true
 tracing.workspace = true

@@ -186,6 +186,9 @@ pub struct ClipboardItem {
     pub preview_text: String,
     pub byte_size: usize,
     pub formats: BTreeMap<String, Vec<u8>>,
+    pub is_pinned: bool,
+    pub tags: Vec<String>,
+    pub note: Option<String>,
     pub is_sensitive: bool,
     pub expires_at: Option<DateTime<Utc>>,
     pub is_encrypted: bool,
@@ -227,6 +230,7 @@ pub struct Tab {
     pub max_items: usize,
     pub is_default: bool,
     pub is_encrypted: bool,
+    pub sync_dir: Option<String>,
 }
 
 #[must_use]

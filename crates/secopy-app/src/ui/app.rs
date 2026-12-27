@@ -21,7 +21,8 @@ use secopy_core::{
 use secopy_crypto::{KeyringStore, SensitiveDetector};
 use secopy_ipc::{IpcCommand, IpcRequest, IpcResponse, IpcServerGuard};
 use secopy_platform::{ClipboardHandle, ShortcutEvent, TrayEvent, TrayHandle, TrayMenuEntry};
-use secopy_storage::Storage;
+use secopy_script::ScriptEngine;
+use secopy_storage::{sync_tab_with_folder, Storage};
 use tracing::{info, warn};
 
 use crate::bridge::{AppEvent, EventBridge};
@@ -29,11 +30,13 @@ use crate::ui::style;
 
 const MAX_DISPLAY_ITEMS: usize = 250;
 const TRAY_RECENT_COUNT: usize = 5;
+const SYNC_EVERY_N_TICKS: u64 = 6; // every 30s (6 * 5s tick)
 
 pub struct BootData {
     pub paths: AppPaths,
     pub config: AppConfig,
     pub storage: Storage,
+    pub script_engine: ScriptEngine,
     pub clipboard: ClipboardHandle,
     pub tray: TrayHandle,
     pub bridge: EventBridge,
@@ -49,6 +52,8 @@ pub enum Message {
     WindowOpened(window::Id),
     SearchChanged(String),
     FilterKindChanged(Option<ContentKind>),
+    ToggleFilterPinned,
+    FilterTagChanged(Option<String>),
     SelectTab(i64),
     ToggleNewTabInput,
     NewTabNameChanged(String),
@@ -58,6 +63,15 @@ pub enum Message {
     SelectItem(usize),
     CopyItem(i64),
     DeleteItem(i64),
+    TogglePinItem(i64),
+    StartAddTag(i64),
+    TagInputChanged(String),
+    SubmitAddTag,
+    RemoveTag(i64, String),
+    StartEditNote(i64),
+    NoteInputChanged(String),
+    SubmitNote,
+    CancelMetaEditor,
     ToggleRevealItem(i64),
     MoveItemUp(i64),
     MoveItemDown(i64),
@@ -75,6 +89,11 @@ pub enum Message {
     ToggleMaskSensitive,
     ToggleUseKeyring,
     ClearActiveTab,
+    SyncDirInputChanged(String),
+    SaveSyncDirAndSync,
+    SyncActiveTabNow,
+    ClearSyncDir,
+    ReloadScripts,
     ToggleVaultPanel,
     VaultPassphraseChanged(String),
     VaultConfirmChanged(String),
@@ -96,6 +115,12 @@ enum EditorState {
     },
 }
 
+enum MetaEditorState {
+    Closed,
+    AddingTag { item_id: i64, value: String },
+    EditingNote { item_id: i64, value: String },
+}
+
 pub struct SecopyApp {
     paths: AppPaths,
     config: AppConfig,
@@ -103,6 +128,7 @@ pub struct SecopyApp {
     detector: SensitiveDetector,
     keyring: KeyringStore,
     storage: Storage,
+    script_engine: ScriptEngine,
     clipboard: ClipboardHandle,
     tray: TrayHandle,
     bridge: EventBridge,
@@ -113,17 +139,23 @@ pub struct SecopyApp {
     search_input_id: text_input::Id,
     new_tab_input_id: text_input::Id,
     vault_input_id: text_input::Id,
+    meta_input_id: text_input::Id,
 
     tabs: Vec<Tab>,
     active_tab_id: i64,
     items: Vec<ClipboardItem>,
+    available_tags: Vec<String>,
     image_thumbs: HashMap<i64, iced_image::Handle>,
     revealed_items: HashSet<i64>,
 
     filter: ItemFilter,
     selected_index: usize,
     editor: EditorState,
+    meta_editor: MetaEditorState,
     show_settings: bool,
+    sync_dir_input: String,
+    tick_counter: u64,
+
     show_vault_panel: bool,
     vault_passphrase: String,
     vault_confirm: String,
@@ -139,11 +171,13 @@ pub struct SecopyApp {
 impl SecopyApp {
     pub fn boot(data: BootData) -> (Self, Task<Message>) {
         let tabs = data.storage.list_tabs().unwrap_or_default();
-        let active_tab_id = tabs
+        let active_tab = tabs
             .iter()
             .find(|t| t.is_default)
             .or_else(|| tabs.first())
-            .map_or(1, |t| t.id);
+            .cloned();
+        let active_tab_id = active_tab.as_ref().map_or(1, |t| t.id);
+        let sync_dir_input = active_tab.and_then(|t| t.sync_dir).unwrap_or_default();
 
         let guard = data.config.build_guard();
         let start_hidden = data.start_hidden || data.config.start_hidden;
@@ -156,6 +190,7 @@ impl SecopyApp {
             detector: SensitiveDetector,
             keyring: KeyringStore::default(),
             storage: data.storage,
+            script_engine: data.script_engine,
             clipboard: data.clipboard,
             tray: data.tray,
             bridge: data.bridge,
@@ -165,15 +200,20 @@ impl SecopyApp {
             search_input_id: text_input::Id::unique(),
             new_tab_input_id: text_input::Id::unique(),
             vault_input_id: text_input::Id::unique(),
+            meta_input_id: text_input::Id::unique(),
             tabs,
             active_tab_id,
             items: Vec::new(),
+            available_tags: Vec::new(),
             image_thumbs: HashMap::new(),
             revealed_items: HashSet::new(),
             filter: ItemFilter::default(),
             selected_index: 0,
             editor: EditorState::Closed,
+            meta_editor: MetaEditorState::Closed,
             show_settings: false,
+            sync_dir_input,
+            tick_counter: 0,
             show_vault_panel: false,
             vault_passphrase: String::new(),
             vault_confirm: String::new(),
@@ -246,10 +286,28 @@ impl SecopyApp {
                 self.selected_index = 0;
                 Task::none()
             }
+            Message::ToggleFilterPinned => {
+                self.filter.only_pinned = !self.filter.only_pinned;
+                self.selected_index = 0;
+                Task::none()
+            }
+            Message::FilterTagChanged(tag) => {
+                self.filter.tag = tag;
+                self.selected_index = 0;
+                Task::none()
+            }
             Message::SelectTab(tab_id) => {
                 self.active_tab_id = tab_id;
                 self.selected_index = 0;
+                self.filter.tag = None;
                 self.editor = EditorState::Closed;
+                self.meta_editor = MetaEditorState::Closed;
+                self.sync_dir_input = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .and_then(|t| t.sync_dir.clone())
+                    .unwrap_or_default();
                 self.reload_active_tab();
                 Task::none()
             }
@@ -289,6 +347,7 @@ impl SecopyApp {
                         Ok(tab) => {
                             self.tabs = self.storage.list_tabs().unwrap_or_default();
                             self.active_tab_id = tab.id;
+                            self.sync_dir_input.clear();
                             self.creating_tab = false;
                             self.new_tab_name.clear();
                             self.new_tab_encrypted = false;
@@ -309,6 +368,7 @@ impl SecopyApp {
                         if self.active_tab_id == tab_id {
                             if let Some(first) = self.tabs.first() {
                                 self.active_tab_id = first.id;
+                                self.sync_dir_input = first.sync_dir.clone().unwrap_or_default();
                             }
                         }
                         self.reload_active_tab();
@@ -334,6 +394,96 @@ impl SecopyApp {
                     self.reload_active_tab();
                     self.sync_tray();
                 }
+                Task::none()
+            }
+            Message::TogglePinItem(item_id) => {
+                if let Some(item) = self.items.iter().find(|i| i.id == item_id) {
+                    let next = !item.is_pinned;
+                    if let Err(err) = self.storage.set_pinned(item_id, next) {
+                        self.status_banner = Some(format!("Pin failed: {err}"));
+                    } else {
+                        self.reload_active_tab();
+                    }
+                }
+                Task::none()
+            }
+            Message::StartAddTag(item_id) => {
+                self.meta_editor = MetaEditorState::AddingTag {
+                    item_id,
+                    value: String::new(),
+                };
+                text_input::focus(self.meta_input_id.clone())
+            }
+            Message::TagInputChanged(val) => {
+                if let MetaEditorState::AddingTag { value, .. } = &mut self.meta_editor {
+                    *value = val;
+                }
+                Task::none()
+            }
+            Message::SubmitAddTag => {
+                if let MetaEditorState::AddingTag { item_id, value } = &self.meta_editor {
+                    let tag = value.trim().to_string();
+                    let id = *item_id;
+                    if !tag.is_empty() {
+                        if let Err(err) = self.storage.add_tag(id, &tag) {
+                            self.status_banner = Some(format!("Tag error: {err}"));
+                        }
+                    }
+                }
+                self.meta_editor = MetaEditorState::Closed;
+                self.reload_active_tab();
+                Task::none()
+            }
+            Message::RemoveTag(item_id, tag) => {
+                let _ = self.storage.remove_tag(item_id, &tag);
+                if self
+                    .filter
+                    .tag
+                    .as_deref()
+                    .is_some_and(|active| active.eq_ignore_ascii_case(&tag))
+                {
+                    self.filter.tag = None;
+                }
+                self.reload_active_tab();
+                Task::none()
+            }
+            Message::StartEditNote(item_id) => {
+                let existing = self
+                    .items
+                    .iter()
+                    .find(|i| i.id == item_id)
+                    .and_then(|i| i.note.clone())
+                    .unwrap_or_default();
+                self.meta_editor = MetaEditorState::EditingNote {
+                    item_id,
+                    value: existing,
+                };
+                text_input::focus(self.meta_input_id.clone())
+            }
+            Message::NoteInputChanged(val) => {
+                if let MetaEditorState::EditingNote { value, .. } = &mut self.meta_editor {
+                    *value = val;
+                }
+                Task::none()
+            }
+            Message::SubmitNote => {
+                if let MetaEditorState::EditingNote { item_id, value } = &self.meta_editor {
+                    let id = *item_id;
+                    let note = if value.trim().is_empty() {
+                        None
+                    } else {
+                        Some(value.as_str())
+                    };
+                    if let Err(err) = self.storage.set_note(id, note) {
+                        self.status_banner = Some(format!("Note error: {err}"));
+                    }
+                }
+                self.meta_editor = MetaEditorState::Closed;
+                self.reload_active_tab();
+                Task::none()
+            }
+            Message::CancelMetaEditor => {
+                self.meta_editor = MetaEditorState::Closed;
                 Task::none()
             }
             Message::ToggleRevealItem(item_id) => {
@@ -416,7 +566,7 @@ impl SecopyApp {
                         if !text_val.trim().is_empty() {
                             let payload = ClipboardContent::from_text(text_val);
                             let (is_sensitive, expires_at) =
-                                self.classify_sensitivity(&payload, false);
+                                self.classify_sensitivity(&payload, false, None);
                             if let Err(err) = self.storage.insert_or_bump_with_options(
                                 self.active_tab_id,
                                 &payload,
@@ -486,6 +636,50 @@ impl SecopyApp {
                     self.reload_active_tab();
                     self.sync_tray();
                 }
+                Task::none()
+            }
+            Message::SyncDirInputChanged(val) => {
+                self.sync_dir_input = val;
+                Task::none()
+            }
+            Message::SaveSyncDirAndSync => {
+                let dir = self.sync_dir_input.trim().to_string();
+                let dir_opt = if dir.is_empty() {
+                    None
+                } else {
+                    Some(dir.as_str())
+                };
+                match self.storage.set_tab_sync_dir(self.active_tab_id, dir_opt) {
+                    Ok(()) => {
+                        self.tabs = self.storage.list_tabs().unwrap_or_default();
+                        if dir_opt.is_some() {
+                            self.run_active_tab_sync();
+                        } else {
+                            self.status_banner =
+                                Some("Folder sync cleared for this tab.".to_string());
+                        }
+                    }
+                    Err(err) => {
+                        self.status_banner = Some(format!("Sync config error: {err}"));
+                    }
+                }
+                Task::none()
+            }
+            Message::SyncActiveTabNow => {
+                self.run_active_tab_sync();
+                Task::none()
+            }
+            Message::ClearSyncDir => {
+                self.sync_dir_input.clear();
+                let _ = self.storage.set_tab_sync_dir(self.active_tab_id, None);
+                self.tabs = self.storage.list_tabs().unwrap_or_default();
+                self.status_banner = Some("Folder sync disabled for active tab.".to_string());
+                Task::none()
+            }
+            Message::ReloadScripts => {
+                self.script_engine = ScriptEngine::load_from_dir(&self.paths.scripts_dir());
+                let count = self.script_engine.loaded_script_names().len();
+                self.status_banner = Some(format!("Loaded {count} Rhai automation script(s)."));
                 Task::none()
             }
             Message::ToggleVaultPanel => {
@@ -579,6 +773,10 @@ impl SecopyApp {
             body = body.push(self.view_settings_panel(p));
         }
 
+        if !matches!(self.meta_editor, MetaEditorState::Closed) {
+            body = body.push(self.view_meta_editor_panel(p));
+        }
+
         if !matches!(self.editor, EditorState::Closed) {
             body = body.push(self.view_editor_panel(p));
         }
@@ -620,7 +818,7 @@ impl SecopyApp {
             ("Vault", p.text_muted)
         };
 
-        let search = text_input("Search clipboard history... (Ctrl+F)", &self.filter.query)
+        let search = text_input("Search text, tags, notes... (Ctrl+F)", &self.filter.query)
             .id(self.search_input_id.clone())
             .on_input(Message::SearchChanged)
             .padding([8, 12])
@@ -669,11 +867,14 @@ impl SecopyApp {
 
         for tab in &self.tabs {
             let active = tab.id == self.active_tab_id;
-            let label = if tab.is_encrypted {
+            let mut label = if tab.is_encrypted {
                 format!("[Vault] {}", tab.name)
             } else {
                 tab.name.clone()
             };
+            if tab.sync_dir.is_some() {
+                label.push_str(" [Sync]");
+            }
             tabs_row = tabs_row.push(
                 button(text(label).size(13))
                     .padding([5, 12])
@@ -730,7 +931,7 @@ impl SecopyApp {
 
         tabs_row = tabs_row.push(horizontal_space());
         tabs_row = tabs_row.push(
-            button(text("Clear Tab").size(12))
+            button(text("Clear Unpinned").size(12))
                 .padding([5, 10])
                 .style(style::danger_button(mode))
                 .on_press(Message::ClearActiveTab),
@@ -756,19 +957,90 @@ impl SecopyApp {
                 .on_press(Message::FilterKindChanged(kind))
         };
 
-        row![
-            filter_btn("All", None),
-            filter_btn("Text", Some(ContentKind::Text)),
-            filter_btn("Images", Some(ContentKind::Image)),
-            filter_btn("HTML", Some(ContentKind::Html)),
-            horizontal_space(),
+        let mut bar = Row::new()
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .push(filter_btn("All", None))
+            .push(filter_btn("Text", Some(ContentKind::Text)))
+            .push(filter_btn("Images", Some(ContentKind::Image)))
+            .push(filter_btn("HTML", Some(ContentKind::Html)))
+            .push(
+                button(text("Pinned").size(12))
+                    .padding([4, 10])
+                    .style(style::tab_button(mode, self.filter.only_pinned))
+                    .on_press(Message::ToggleFilterPinned),
+            );
+
+        for tag in self.available_tags.iter().take(6) {
+            let active = self
+                .filter
+                .tag
+                .as_deref()
+                .is_some_and(|t| t.eq_ignore_ascii_case(tag));
+            let next = if active { None } else { Some(tag.clone()) };
+            bar = bar.push(
+                button(text(format!("#{tag}")).size(11))
+                    .padding([4, 8])
+                    .style(style::tab_button(mode, active))
+                    .on_press(Message::FilterTagChanged(next)),
+            );
+        }
+
+        bar = bar.push(horizontal_space()).push(
             text(format!("{visible_count} items"))
                 .size(12)
                 .color(p.text_muted),
+        );
+
+        bar.into()
+    }
+
+    fn view_meta_editor_panel(&self, p: style::Palette) -> Element<'_, Message> {
+        let mode = self.config.theme;
+        let (label, placeholder, val, on_change, on_submit) = match &self.meta_editor {
+            MetaEditorState::AddingTag { value, .. } => (
+                "Add Tag:",
+                "e.g. work, snippet, url",
+                value.as_str(),
+                Message::TagInputChanged as fn(String) -> Message,
+                Message::SubmitAddTag,
+            ),
+            MetaEditorState::EditingNote { value, .. } => (
+                "Edit Note:",
+                "Write a note (leave empty to remove)...",
+                value.as_str(),
+                Message::NoteInputChanged as fn(String) -> Message,
+                Message::SubmitNote,
+            ),
+            MetaEditorState::Closed => return row![].into(),
+        };
+
+        let content = row![
+            text(label).size(13).color(p.accent),
+            text_input(placeholder, val)
+                .id(self.meta_input_id.clone())
+                .on_input(on_change)
+                .on_submit(on_submit.clone())
+                .padding([6, 10])
+                .size(13)
+                .width(Length::Fill),
+            button(text("Save").size(12))
+                .padding([6, 12])
+                .style(style::tab_button(mode, true))
+                .on_press(on_submit),
+            button(text("Cancel").size(12))
+                .padding([6, 10])
+                .style(style::subtle_button(mode))
+                .on_press(Message::CancelMetaEditor),
         ]
-        .spacing(6)
-        .align_y(Alignment::Center)
-        .into()
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        container(content)
+            .padding(10)
+            .width(Length::Fill)
+            .style(style::surface_container(mode))
+            .into()
     }
 
     fn view_vault_panel(&self, p: style::Palette) -> Element<'_, Message> {
@@ -914,9 +1186,22 @@ impl SecopyApp {
 
     fn view_settings_panel(&self, p: style::Palette) -> Element<'_, Message> {
         let mode = self.config.theme;
-        let panel = column![
+        let scripts = self.script_engine.loaded_script_names();
+        let scripts_label = if scripts.is_empty() {
+            format!("Rhai hooks: none ({})", self.paths.scripts_dir().display())
+        } else {
+            format!("Rhai hooks ({}): {}", scripts.len(), scripts.join(", "))
+        };
+
+        let active_is_encrypted = self
+            .tabs
+            .iter()
+            .find(|t| t.id == self.active_tab_id)
+            .is_some_and(|t| t.is_encrypted);
+
+        let mut panel = column![
             row![
-                text("Settings & Security Diagnostics")
+                text("Settings, Folder Sync & Automation")
                     .size(14)
                     .color(p.text_primary),
                 horizontal_space(),
@@ -993,11 +1278,60 @@ impl SecopyApp {
                 .on_press(Message::ToggleUseKeyring),
             ]
             .spacing(8),
+        ]
+        .spacing(8);
+
+        if active_is_encrypted {
+            panel = panel.push(
+                text("Folder Sync is disabled for encrypted tabs to prevent plaintext leakage.")
+                    .size(11)
+                    .color(p.warning),
+            );
+        } else {
+            panel = panel.push(
+                row![
+                    text("Tab Sync Dir:").size(12).color(p.text_muted),
+                    text_input("/path/to/sync/folder", &self.sync_dir_input)
+                        .on_input(Message::SyncDirInputChanged)
+                        .on_submit(Message::SaveSyncDirAndSync)
+                        .padding([4, 8])
+                        .size(12)
+                        .width(Length::Fill),
+                    button(text("Save & Sync").size(11))
+                        .padding([5, 10])
+                        .style(style::tab_button(mode, true))
+                        .on_press(Message::SaveSyncDirAndSync),
+                    button(text("Sync Now").size(11))
+                        .padding([5, 10])
+                        .style(style::subtle_button(mode))
+                        .on_press(Message::SyncActiveTabNow),
+                    button(text("Clear").size(11))
+                        .padding([5, 8])
+                        .style(style::danger_button(mode))
+                        .on_press(Message::ClearSyncDir),
+                ]
+                .spacing(6)
+                .align_y(Alignment::Center),
+            );
+        }
+
+        panel = panel.push(
+            row![
+                text(scripts_label).size(11).color(p.text_muted),
+                horizontal_space(),
+                button(text("Reload Scripts").size(11))
+                    .padding([4, 10])
+                    .style(style::subtle_button(mode))
+                    .on_press(Message::ReloadScripts),
+            ]
+            .align_y(Alignment::Center),
+        );
+
+        panel = panel.push(
             text(format!("DB: {}", self.paths.database_file().display()))
                 .size(11)
                 .color(p.text_muted),
-        ]
-        .spacing(8);
+        );
 
         container(panel)
             .padding(12)
@@ -1097,6 +1431,14 @@ impl SecopyApp {
             .spacing(6)
             .align_y(Alignment::Center);
 
+            if item.is_pinned {
+                meta_row = meta_row.push(
+                    container(text("PIN").size(10))
+                        .padding([2, 6])
+                        .style(style::badge_container(Color::from_rgb8(0x38, 0xBD, 0xF8))),
+                );
+            }
+
             if item.is_encrypted {
                 meta_row = meta_row.push(
                     container(text("VAULT").size(10))
@@ -1153,6 +1495,24 @@ impl SecopyApp {
                             .on_press(Message::CopyItem(item.id)),
                     )
                     .push(
+                        button(text(if item.is_pinned { "Unpin" } else { "Pin" }).size(11))
+                            .padding([3, 8])
+                            .style(style::subtle_button(mode))
+                            .on_press(Message::TogglePinItem(item.id)),
+                    )
+                    .push(
+                        button(text("+Tag").size(11))
+                            .padding([3, 8])
+                            .style(style::subtle_button(mode))
+                            .on_press(Message::StartAddTag(item.id)),
+                    )
+                    .push(
+                        button(text("Note").size(11))
+                            .padding([3, 8])
+                            .style(style::subtle_button(mode))
+                            .on_press(Message::StartEditNote(item.id)),
+                    )
+                    .push(
                         button(text("Edit").size(11))
                             .padding([3, 8])
                             .style(style::subtle_button(mode))
@@ -1207,6 +1567,32 @@ impl SecopyApp {
                     card_content.push(text(&item.preview_text).size(13).color(p.text_primary));
             }
 
+            if let Some(note) = &item.note {
+                card_content =
+                    card_content.push(text(format!("Note: {note}")).size(12).color(p.text_muted));
+            }
+
+            if !item.tags.is_empty() {
+                let mut tags_row = Row::new().spacing(5).align_y(Alignment::Center);
+                for tag in &item.tags {
+                    if selected {
+                        tags_row = tags_row.push(
+                            button(text(format!("#{tag} ×")).size(11))
+                                .padding([2, 6])
+                                .style(style::subtle_button(mode))
+                                .on_press(Message::RemoveTag(item.id, tag.clone())),
+                        );
+                    } else {
+                        tags_row = tags_row.push(
+                            container(text(format!("#{tag}")).size(11))
+                                .padding([2, 6])
+                                .style(style::badge_container(Color::from_rgb8(0xA7, 0x8B, 0xFA))),
+                        );
+                    }
+                }
+                card_content = card_content.push(tags_row);
+            }
+
             let card = button(
                 container(card_content)
                     .padding([10, 12])
@@ -1250,15 +1636,38 @@ impl SecopyApp {
                 if !self.config.monitoring_enabled {
                     return Task::none();
                 }
-                let Some(sanitized) = self.guard.sanitize(content) else {
+                let Some(mut sanitized) = self.guard.sanitize(content) else {
                     return Task::none();
                 };
-                let target_tab_id = self
-                    .storage
-                    .default_tab()
-                    .map_or(self.active_tab_id, |t| t.id);
 
-                let (is_sensitive, expires_at) = self.classify_sensitivity(&sanitized, false);
+                let detected = self.config.auto_detect_sensitive
+                    && self.detector.inspect_content(&sanitized).is_some();
+                let mimes: Vec<String> = sanitized.formats.keys().cloned().collect();
+                let hook_text = sanitized.primary_text().unwrap_or_default();
+                let outcome = self
+                    .script_engine
+                    .run_on_copy_hooks(&hook_text, &mimes, detected);
+
+                if outcome.ignore {
+                    return Task::none();
+                }
+                if let Some(replaced) = outcome.replaced_text {
+                    sanitized = ClipboardContent::from_text(replaced);
+                }
+
+                let target_tab_id = if let Some(tab_name) = outcome.target_tab.as_deref() {
+                    self.resolve_or_create_tab(tab_name)
+                } else {
+                    self.storage
+                        .default_tab()
+                        .map_or(self.active_tab_id, |t| t.id)
+                };
+
+                let (is_sensitive, expires_at) = self.classify_sensitivity(
+                    &sanitized,
+                    outcome.force_sensitive,
+                    outcome.ttl_seconds,
+                );
 
                 match self.storage.insert_or_bump_with_options(
                     target_tab_id,
@@ -1267,6 +1676,16 @@ impl SecopyApp {
                     expires_at,
                 ) {
                     Ok(item) => {
+                        if outcome.pin {
+                            let _ = self.storage.set_pinned(item.id, true);
+                        }
+                        if let Some(note) = outcome.note.as_deref() {
+                            let _ = self.storage.set_note(item.id, Some(note));
+                        }
+                        for tag in &outcome.tags {
+                            let _ = self.storage.add_tag(item.id, tag);
+                        }
+                        self.tabs = self.storage.list_tabs().unwrap_or_default();
                         if item.tab_id == self.active_tab_id {
                             self.reload_active_tab();
                         }
@@ -1292,12 +1711,16 @@ impl SecopyApp {
                 Task::none()
             }
             AppEvent::HousekeepingTick => {
+                self.tick_counter = self.tick_counter.wrapping_add(1);
                 if let Ok(purged) = self.storage.purge_expired_items() {
                     if purged > 0 {
                         info!(purged, "purged expired sensitive clipboard items");
                         self.reload_active_tab();
                         self.sync_tray();
                     }
+                }
+                if self.tick_counter % SYNC_EVERY_N_TICKS == 0 {
+                    self.run_background_folder_syncs();
                 }
                 if self.storage.is_vault_unlocked() && self.config.vault_auto_lock_minutes > 0 {
                     let timeout = StdDuration::from_secs(self.config.vault_auto_lock_minutes * 60);
@@ -1380,6 +1803,36 @@ impl SecopyApp {
                 let _ = req.reply.send(response);
                 Task::none()
             }
+            IpcCommand::Pin { index, tab, pinned } => {
+                let response = self.exec_ipc_pin(index, tab.as_deref(), pinned);
+                let _ = req.reply.send(response);
+                Task::none()
+            }
+            IpcCommand::Tag {
+                index,
+                tab,
+                tag,
+                remove,
+            } => {
+                let response = self.exec_ipc_tag(index, tab.as_deref(), &tag, remove);
+                let _ = req.reply.send(response);
+                Task::none()
+            }
+            IpcCommand::Note { index, tab, note } => {
+                let response = self.exec_ipc_note(index, tab.as_deref(), note.as_deref());
+                let _ = req.reply.send(response);
+                Task::none()
+            }
+            IpcCommand::Sync { tab, dir } => {
+                let response = self.exec_ipc_sync(tab.as_deref(), dir.as_deref());
+                let _ = req.reply.send(response);
+                Task::none()
+            }
+            IpcCommand::Eval { script } => {
+                let response = self.exec_ipc_eval(&script);
+                let _ = req.reply.send(response);
+                Task::none()
+            }
         }
     }
 
@@ -1413,7 +1866,7 @@ impl SecopyApp {
             Err(err) => return IpcResponse::err(err),
         };
         let content = ClipboardContent::from_text(text);
-        let (is_sensitive, expires_at) = self.classify_sensitivity(&content, sensitive);
+        let (is_sensitive, expires_at) = self.classify_sensitivity(&content, sensitive, None);
         match self
             .storage
             .insert_or_bump_with_options(tab.id, &content, is_sensitive, expires_at)
@@ -1479,7 +1932,23 @@ impl SecopyApp {
                     } else {
                         item.preview_text.replace('\n', " ")
                     };
-                    lines.push(format!("{i}: [{}] {preview}", item.kind.badge_label()));
+                    let pin_prefix = if item.is_pinned { "[PIN] " } else { "" };
+                    let tags_suffix = if item.tags.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            " ({})",
+                            item.tags
+                                .iter()
+                                .map(|t| format!("#{t}"))
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                        )
+                    };
+                    lines.push(format!(
+                        "{i}: {pin_prefix}[{}] {preview}{tags_suffix}",
+                        item.kind.badge_label()
+                    ));
                 }
                 IpcResponse::ok_data(lines.join("\n"))
             }
@@ -1492,6 +1961,7 @@ impl SecopyApp {
             match self.storage.find_tab_by_name(tab_name) {
                 Ok(Some(existing)) => {
                     self.active_tab_id = existing.id;
+                    self.sync_dir_input = existing.sync_dir.unwrap_or_default();
                     self.reload_active_tab();
                     IpcResponse::ok_data(existing.name)
                 }
@@ -1503,6 +1973,7 @@ impl SecopyApp {
                     Ok(created) => {
                         self.tabs = self.storage.list_tabs().unwrap_or_default();
                         self.active_tab_id = created.id;
+                        self.sync_dir_input.clear();
                         self.reload_active_tab();
                         IpcResponse::ok_data(created.name)
                     }
@@ -1515,14 +1986,140 @@ impl SecopyApp {
                 .tabs
                 .iter()
                 .map(|t| {
+                    let mut flags = Vec::new();
                     if t.is_encrypted {
-                        format!("{} [encrypted]", t.name)
-                    } else {
+                        flags.push("encrypted".to_string());
+                    }
+                    if let Some(dir) = &t.sync_dir {
+                        flags.push(format!("sync:{dir}"));
+                    }
+                    if flags.is_empty() {
                         t.name.clone()
+                    } else {
+                        format!("{} [{}]", t.name, flags.join(", "))
                     }
                 })
                 .collect();
             IpcResponse::ok_data(lines.join("\n"))
+        }
+    }
+
+    fn exec_ipc_pin(&mut self, index: usize, tab_name: Option<&str>, pinned: bool) -> IpcResponse {
+        let tab = match self.resolve_tab_by_name(tab_name) {
+            Ok(t) => t,
+            Err(err) => return IpcResponse::err(err),
+        };
+        let Ok(Some(item)) = self.storage.get_item_by_index(tab.id, index) else {
+            return IpcResponse::err(format!("no item at index {index}"));
+        };
+        match self.storage.set_pinned(item.id, pinned) {
+            Ok(()) => {
+                if tab.id == self.active_tab_id {
+                    self.reload_active_tab();
+                }
+                IpcResponse::ok(if pinned { "pinned" } else { "unpinned" })
+            }
+            Err(err) => IpcResponse::err(err.to_string()),
+        }
+    }
+
+    fn exec_ipc_tag(
+        &mut self,
+        index: usize,
+        tab_name: Option<&str>,
+        tag: &str,
+        remove: bool,
+    ) -> IpcResponse {
+        let target_tab = match self.resolve_tab_by_name(tab_name) {
+            Ok(t) => t,
+            Err(err) => return IpcResponse::err(err),
+        };
+        let Ok(Some(item)) = self.storage.get_item_by_index(target_tab.id, index) else {
+            return IpcResponse::err(format!("no item at index {index}"));
+        };
+        let res = if remove {
+            self.storage.remove_tag(item.id, tag)
+        } else {
+            self.storage.add_tag(item.id, tag)
+        };
+        match res {
+            Ok(()) => {
+                if target_tab.id == self.active_tab_id {
+                    self.reload_active_tab();
+                }
+                IpcResponse::ok("updated")
+            }
+            Err(err) => IpcResponse::err(err.to_string()),
+        }
+    }
+
+    fn exec_ipc_note(
+        &mut self,
+        index: usize,
+        tab_name: Option<&str>,
+        note: Option<&str>,
+    ) -> IpcResponse {
+        let tab = match self.resolve_tab_by_name(tab_name) {
+            Ok(t) => t,
+            Err(err) => return IpcResponse::err(err),
+        };
+        let Ok(Some(item)) = self.storage.get_item_by_index(tab.id, index) else {
+            return IpcResponse::err(format!("no item at index {index}"));
+        };
+        match self.storage.set_note(item.id, note) {
+            Ok(()) => {
+                if tab.id == self.active_tab_id {
+                    self.reload_active_tab();
+                }
+                IpcResponse::ok("updated")
+            }
+            Err(err) => IpcResponse::err(err.to_string()),
+        }
+    }
+
+    fn exec_ipc_sync(&mut self, tab_name: Option<&str>, dir: Option<&str>) -> IpcResponse {
+        let tab = match self.resolve_tab_by_name(tab_name) {
+            Ok(t) => t,
+            Err(err) => return IpcResponse::err(err),
+        };
+        if let Some(path) = dir {
+            if let Err(err) = self.storage.set_tab_sync_dir(tab.id, Some(path)) {
+                return IpcResponse::err(err.to_string());
+            }
+            self.tabs = self.storage.list_tabs().unwrap_or_default();
+        }
+        match sync_tab_with_folder(&self.storage, tab.id, &self.guard) {
+            Ok(summary) => {
+                if tab.id == self.active_tab_id {
+                    self.reload_active_tab();
+                }
+                IpcResponse::ok_data(format!(
+                    "synced '{}': {} exported, {} imported",
+                    tab.name, summary.exported, summary.imported
+                ))
+            }
+            Err(err) => IpcResponse::err(err.to_string()),
+        }
+    }
+
+    fn exec_ipc_eval(&mut self, script: &str) -> IpcResponse {
+        let default_tab_id = self
+            .storage
+            .default_tab()
+            .map_or(self.active_tab_id, |t| t.id);
+        match ScriptEngine::eval_expression(
+            script,
+            &self.storage,
+            default_tab_id,
+            self.config.max_items_per_tab,
+        ) {
+            Ok(out) => {
+                self.tabs = self.storage.list_tabs().unwrap_or_default();
+                self.reload_active_tab();
+                self.sync_tray();
+                IpcResponse::ok_data(out)
+            }
+            Err(err) => IpcResponse::err(err.to_string()),
         }
     }
 
@@ -1534,6 +2131,51 @@ impl SecopyApp {
                 .ok_or_else(|| format!("tab not found: {tab_name}"))
         } else {
             self.storage.default_tab().map_err(|e| e.to_string())
+        }
+    }
+
+    fn resolve_or_create_tab(&self, name: &str) -> i64 {
+        if let Ok(Some(tab)) = self.storage.find_tab_by_name(name) {
+            return tab.id;
+        }
+        if let Ok(created) = self.storage.create_tab(name, self.config.max_items_per_tab) {
+            return created.id;
+        }
+        self.storage
+            .default_tab()
+            .map_or(self.active_tab_id, |t| t.id)
+    }
+
+    fn run_active_tab_sync(&mut self) {
+        match sync_tab_with_folder(&self.storage, self.active_tab_id, &self.guard) {
+            Ok(summary) => {
+                self.status_banner = Some(format!(
+                    "Folder sync complete: {} exported, {} imported.",
+                    summary.exported, summary.imported
+                ));
+                self.reload_active_tab();
+                self.sync_tray();
+            }
+            Err(err) => {
+                self.status_banner = Some(format!("Folder sync failed: {err}"));
+            }
+        }
+    }
+
+    fn run_background_folder_syncs(&mut self) {
+        let mut active_changed = false;
+        for tab in &self.tabs {
+            if !tab.is_encrypted && tab.sync_dir.is_some() {
+                if let Ok(summary) = sync_tab_with_folder(&self.storage, tab.id, &self.guard) {
+                    if summary.imported > 0 && tab.id == self.active_tab_id {
+                        active_changed = true;
+                    }
+                }
+            }
+        }
+        if active_changed {
+            self.reload_active_tab();
+            self.sync_tray();
         }
     }
 
@@ -1594,6 +2236,7 @@ impl SecopyApp {
         self.revealed_items.clear();
         self.image_thumbs.clear();
         self.editor = EditorState::Closed;
+        self.meta_editor = MetaEditorState::Closed;
         self.status_banner = Some(banner.to_string());
         self.reload_active_tab();
         self.sync_tray();
@@ -1603,12 +2246,14 @@ impl SecopyApp {
         &self,
         content: &ClipboardContent,
         force_sensitive: bool,
+        ttl_override: Option<u64>,
     ) -> (bool, Option<DateTime<Utc>>) {
         let detected =
             self.config.auto_detect_sensitive && self.detector.inspect_content(content).is_some();
         let is_sensitive = force_sensitive || detected;
-        let expires_at = if is_sensitive && self.config.sensitive_ttl_seconds > 0 {
-            Some(Utc::now() + Duration::seconds(self.config.sensitive_ttl_seconds as i64))
+        let ttl = ttl_override.unwrap_or(self.config.sensitive_ttl_seconds);
+        let expires_at = if (is_sensitive || ttl_override.is_some()) && ttl > 0 {
+            Some(Utc::now() + Duration::seconds(ttl as i64))
         } else {
             None
         };
@@ -1628,6 +2273,12 @@ impl SecopyApp {
         if !matches!(self.editor, EditorState::Closed) {
             if *key == Key::Named(Named::Escape) {
                 self.editor = EditorState::Closed;
+            }
+            return Task::none();
+        }
+        if !matches!(self.meta_editor, MetaEditorState::Closed) {
+            if *key == Key::Named(Named::Escape) {
+                self.meta_editor = MetaEditorState::Closed;
             }
             return Task::none();
         }
@@ -1729,6 +2380,10 @@ impl SecopyApp {
         self.items = self
             .storage
             .list_items(self.active_tab_id, MAX_DISPLAY_ITEMS)
+            .unwrap_or_default();
+        self.available_tags = self
+            .storage
+            .list_tags_in_tab(self.active_tab_id)
             .unwrap_or_default();
 
         for item in &self.items {

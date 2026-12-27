@@ -39,6 +39,15 @@ pub enum StorageError {
 
     #[error("vault is not initialized yet")]
     VaultNotInitialized,
+
+    #[error("invalid tag: {0}")]
+    InvalidTag(String),
+
+    #[error("folder sync is disabled for encrypted tabs to prevent plaintext leakage")]
+    CannotSyncEncryptedTab,
+
+    #[error("sync directory is not configured for tab {0}")]
+    SyncDirNotConfigured(i64),
 }
 
 pub type Result<T> = std::result::Result<T, StorageError>;
