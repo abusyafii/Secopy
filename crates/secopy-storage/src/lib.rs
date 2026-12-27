@@ -423,7 +423,7 @@ impl Storage {
         let byte_size = content.total_bytes();
         let vault_session = self.current_vault_session()?;
 
-        let item_id = {
+        let (item_id, evicted) = {
             let mut conn = self.lock()?;
             let tx = conn.transaction()?;
 
@@ -466,14 +466,14 @@ impl Storage {
                 )
                 .optional()?;
 
-            let id = if let Some(id) = existing_id {
+            let (id, evicted) = if let Some(id) = existing_id {
                 tx.execute(
                     "UPDATE items
                      SET position = ?1, updated_at = ?2, is_sensitive = ?3, expires_at = ?4
                      WHERE id = ?5",
                     params![top_pos, now_str, i64::from(is_sensitive), expires_str, id],
                 )?;
-                id
+                (id, 0usize)
             } else {
                 tx.execute(
                     "INSERT INTO items
@@ -529,7 +529,7 @@ impl Storage {
                     |r| r.get(0),
                 )?;
                 let unpinned_budget = (max_items - pinned_count).max(0);
-                tx.execute(
+                let evicted = tx.execute(
                     "DELETE FROM items
                      WHERE id IN (
                          SELECT id FROM items
@@ -540,19 +540,50 @@ impl Storage {
                     params![tab_id, unpinned_budget],
                 )?;
 
-                new_id
+                (new_id, evicted)
             };
 
             tx.commit()?;
-            id
+            (id, evicted)
         };
 
-        let _ = self.prune_unreferenced_blobs();
+        if evicted > 0 {
+            let _ = self.prune_unreferenced_blobs();
+        }
         self.get_item(item_id)?
             .ok_or(StorageError::ItemNotFound(item_id))
     }
 
     pub fn list_items(&self, tab_id: i64, limit: usize) -> Result<Vec<ClipboardItem>> {
+        self.list_items_inner(tab_id, limit, true)
+    }
+
+    /// Lightweight metadata-only listing that skips loading raw payloads and image blobs from disk.
+    /// Use this for UI lists, tray menus, and CLI summaries; load full formats on demand via `get_item()`.
+    pub fn list_item_summaries(&self, tab_id: i64, limit: usize) -> Result<Vec<ClipboardItem>> {
+        self.list_items_inner(tab_id, limit, false)
+    }
+
+    /// Returns `true` if any tab currently has a folder sync directory configured.
+    pub fn has_any_sync_dir(&self) -> Result<bool> {
+        let conn = self.lock()?;
+        let exists: bool = conn
+            .query_row(
+                "SELECT 1 FROM tabs WHERE sync_dir IS NOT NULL AND trim(sync_dir) != '' LIMIT 1",
+                [],
+                |_| Ok(true),
+            )
+            .optional()?
+            .unwrap_or(false);
+        Ok(exists)
+    }
+
+    fn list_items_inner(
+        &self,
+        tab_id: i64,
+        limit: usize,
+        include_formats: bool,
+    ) -> Result<Vec<ClipboardItem>> {
         let now_str = Utc::now().to_rfc3339();
         let vault_session = self.current_vault_session()?;
         let conn = self.lock()?;
@@ -590,7 +621,16 @@ impl Storage {
         let mut items = Vec::with_capacity(rows.len());
         for row in rows {
             let item_tags = tags_by_item.remove(&row.id).unwrap_or_default();
-            items.push(self.hydrate_item(&conn, row, Some(item_tags), vault_session.as_ref())?);
+            if include_formats {
+                items.push(self.hydrate_item(
+                    &conn,
+                    row,
+                    Some(item_tags),
+                    vault_session.as_ref(),
+                )?);
+            } else {
+                items.push(self.hydrate_summary(&conn, row, item_tags, vault_session.as_ref())?);
+            }
         }
         Ok(items)
     }
@@ -1045,6 +1085,44 @@ impl Storage {
             }
         }
         self.blobs.prune(&referenced)
+    }
+
+    fn hydrate_summary(
+        &self,
+        conn: &Connection,
+        row: RawItemRow,
+        tags: Vec<String>,
+        vault_session: Option<&VaultSession>,
+    ) -> Result<ClipboardItem> {
+        let preview_text = if row.is_encrypted {
+            if let Some(session) = vault_session {
+                let formats = self.load_formats(conn, row.id, true, Some(session))?;
+                ClipboardContent::new(formats).preview_text(PREVIEW_MAX_CHARS)
+            } else {
+                ENCRYPTED_PLACEHOLDER.to_string()
+            }
+        } else {
+            row.preview_text
+        };
+
+        Ok(ClipboardItem {
+            id: row.id,
+            tab_id: row.tab_id,
+            position: row.position,
+            content_hash: row.content_hash,
+            kind: ContentKind::from_db_str(&row.kind_str),
+            preview_text,
+            byte_size: row.byte_size as usize,
+            formats: BTreeMap::new(),
+            is_pinned: row.is_pinned,
+            tags,
+            note: row.note,
+            is_sensitive: row.is_sensitive,
+            expires_at: row.expires_at.as_deref().map(parse_timestamp),
+            is_encrypted: row.is_encrypted,
+            created_at: parse_timestamp(&row.created_at),
+            updated_at: parse_timestamp(&row.updated_at),
+        })
     }
 
     fn hydrate_item(

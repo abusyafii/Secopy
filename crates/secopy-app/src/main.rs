@@ -37,6 +37,8 @@ fn main() -> Result<()> {
     paths.ensure_dirs()?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .thread_name("secopy-bg")
         .enable_all()
         .build()?;
 
@@ -104,7 +106,7 @@ fn main() -> Result<()> {
         runtime.block_on(secopy_platform::init_platform(&config.toggle_shortcut));
     let clipboard = platform_services.clipboard.clone();
     let tray = platform_services.tray.clone();
-    let bridge = EventBridge::spawn(platform_services, ipc_rx, runtime.handle());
+    let bridge = EventBridge::spawn(platform_services, ipc_rx, storage.clone(), runtime.handle());
 
     let boot_data = BootData {
         paths,

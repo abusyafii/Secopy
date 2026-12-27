@@ -30,8 +30,9 @@ use crate::ui::icons::{glyph, icon_btn, Icon, IconTone};
 use crate::ui::style;
 
 const MAX_DISPLAY_ITEMS: usize = 250;
+const INITIAL_VISIBLE_ITEMS: usize = 40;
+const VISIBLE_ITEMS_STEP: usize = 40;
 const TRAY_RECENT_COUNT: usize = 5;
-const SYNC_EVERY_N_TICKS: u64 = 6; // every 30s (6 * 5s tick)
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../../assets/icons/secopy-64.png");
 
 pub struct BootData {
@@ -105,6 +106,7 @@ pub enum Message {
     LockVaultNow,
     ForgetKeyringPassphrase,
     DismissBanner,
+    LoadMoreItems,
     KeyPressed(Key, Modifiers),
 }
 
@@ -155,11 +157,11 @@ pub struct SecopyApp {
 
     filter: ItemFilter,
     selected_index: usize,
+    visible_limit: usize,
     editor: EditorState,
     meta_editor: MetaEditorState,
     show_settings: bool,
     sync_dir_input: String,
-    tick_counter: u64,
 
     show_vault_panel: bool,
     has_vault: bool,
@@ -219,11 +221,11 @@ impl SecopyApp {
             revealed_items: HashSet::new(),
             filter: ItemFilter::default(),
             selected_index: 0,
+            visible_limit: INITIAL_VISIBLE_ITEMS,
             editor: EditorState::Closed,
             meta_editor: MetaEditorState::Closed,
             show_settings: false,
             sync_dir_input,
-            tick_counter: 0,
             show_vault_panel: false,
             has_vault,
             vault_unlocked,
@@ -237,7 +239,6 @@ impl SecopyApp {
             status_banner: None,
         };
 
-        app.reload_active_tab();
         app.sync_tray();
 
         let task = if start_hidden {
@@ -271,7 +272,10 @@ impl SecopyApp {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
-        if !matches!(message, Message::Background(AppEvent::HousekeepingTick)) {
+        if !matches!(
+            message,
+            Message::Background(AppEvent::HousekeepingTick { .. })
+        ) {
             self.last_activity = Instant::now();
         }
 
@@ -280,6 +284,7 @@ impl SecopyApp {
             Message::WindowCloseRequested(id) => {
                 if self.main_window == Some(id) {
                     self.main_window = None;
+                    self.release_ui_cache();
                     return window::close(id);
                 }
                 Task::none()
@@ -291,31 +296,37 @@ impl SecopyApp {
             Message::SearchChanged(q) => {
                 self.filter.query = q;
                 self.selected_index = 0;
+                self.visible_limit = INITIAL_VISIBLE_ITEMS;
                 Task::none()
             }
             Message::ClearSearch => {
                 self.filter.query.clear();
                 self.selected_index = 0;
+                self.visible_limit = INITIAL_VISIBLE_ITEMS;
                 text_input::focus(self.search_input_id.clone())
             }
             Message::FilterKindChanged(kind) => {
                 self.filter.kind = kind;
                 self.selected_index = 0;
+                self.visible_limit = INITIAL_VISIBLE_ITEMS;
                 Task::none()
             }
             Message::ToggleFilterPinned => {
                 self.filter.only_pinned = !self.filter.only_pinned;
                 self.selected_index = 0;
+                self.visible_limit = INITIAL_VISIBLE_ITEMS;
                 Task::none()
             }
             Message::FilterTagChanged(tag) => {
                 self.filter.tag = tag;
                 self.selected_index = 0;
+                self.visible_limit = INITIAL_VISIBLE_ITEMS;
                 Task::none()
             }
             Message::SelectTab(tab_id) => {
                 self.active_tab_id = tab_id;
                 self.selected_index = 0;
+                self.visible_limit = INITIAL_VISIBLE_ITEMS;
                 self.filter.tag = None;
                 self.editor = EditorState::Closed;
                 self.meta_editor = MetaEditorState::Closed;
@@ -534,18 +545,25 @@ impl SecopyApp {
                 Task::none()
             }
             Message::StartEditItem(item_id) => {
-                if let Some(item) = self.items.iter().find(|i| i.id == item_id) {
-                    if item.is_encrypted && item.formats.is_empty() {
-                        self.show_vault_panel = true;
-                        self.status_banner =
-                            Some("Unlock the vault before editing encrypted items.".to_string());
-                        return text_input::focus(self.vault_input_id.clone());
+                match self.storage.get_item(item_id) {
+                    Ok(Some(item)) => {
+                        if item.is_encrypted && item.formats.is_empty() {
+                            self.show_vault_panel = true;
+                            self.status_banner = Some(
+                                "Unlock the vault before editing encrypted items.".to_string(),
+                            );
+                            return text_input::focus(self.vault_input_id.clone());
+                        }
+                        let initial = item.primary_text().unwrap_or_default();
+                        self.editor = EditorState::EditingItem {
+                            item_id,
+                            content: text_editor::Content::with_text(&initial),
+                        };
                     }
-                    let initial = item.primary_text().unwrap_or_default();
-                    self.editor = EditorState::EditingItem {
-                        item_id,
-                        content: text_editor::Content::with_text(&initial),
-                    };
+                    Ok(None) => {}
+                    Err(err) => {
+                        self.status_banner = Some(format!("Read failed: {err}"));
+                    }
                 }
                 Task::none()
             }
@@ -755,6 +773,11 @@ impl SecopyApp {
             }
             Message::DismissBanner => {
                 self.status_banner = None;
+                Task::none()
+            }
+            Message::LoadMoreItems => {
+                self.visible_limit = self.visible_limit.saturating_add(VISIBLE_ITEMS_STEP);
+                self.ensure_visible_thumbnails();
                 Task::none()
             }
             Message::KeyPressed(key, modifiers) => self.handle_key_press(&key, modifiers),
@@ -1638,8 +1661,10 @@ impl SecopyApp {
         }
 
         let mut list = Column::new().spacing(7).width(Length::Fill);
+        let now = Utc::now();
+        let visible_count = filtered.len().min(self.visible_limit);
 
-        for (idx, item) in filtered.iter().enumerate() {
+        for (idx, item) in filtered[..visible_count].iter().enumerate() {
             let selected = idx == self.selected_index;
             let is_masked = item.is_sensitive
                 && self.config.mask_sensitive_items
@@ -1670,7 +1695,7 @@ impl SecopyApp {
             }
             if let Some(exp) = item.expires_at {
                 meta_row = meta_row.push(
-                    container(text(format_expiry_countdown(exp)).size(10))
+                    container(text(format_expiry_countdown(exp, now)).size(10))
                         .padding([2, 6])
                         .style(style::pill_badge(p.danger)),
                 );
@@ -1681,7 +1706,7 @@ impl SecopyApp {
                     text(format!(
                         "{} · {}",
                         format_byte_size(item.byte_size),
-                        format_relative_time(item.updated_at),
+                        format_relative_time(item.updated_at, now),
                     ))
                     .size(11)
                     .color(p.text_muted),
@@ -1862,6 +1887,25 @@ impl SecopyApp {
             list = list.push(card);
         }
 
+        if filtered.len() > visible_count {
+            let remaining = filtered.len() - visible_count;
+            list = list.push(
+                container(
+                    button(
+                        text(format!("Show more ({remaining} remaining)"))
+                            .size(12)
+                            .color(p.text_secondary),
+                    )
+                    .padding([6, 14])
+                    .style(style::tab_pill(mode, false))
+                    .on_press(Message::LoadMoreItems),
+                )
+                .width(Length::Fill)
+                .center_x(Length::Fill)
+                .padding([4, 0]),
+            );
+        }
+
         scrollable(list)
             .height(Length::Fill)
             .width(Length::Fill)
@@ -1955,7 +1999,7 @@ impl SecopyApp {
                             let _ = self.storage.add_tag(item.id, tag);
                         }
                         self.tabs = self.storage.list_tabs().unwrap_or_default();
-                        if item.tab_id == self.active_tab_id {
+                        if item.tab_id == self.active_tab_id && self.main_window.is_some() {
                             self.reload_active_tab();
                         }
                         self.sync_tray();
@@ -1994,19 +2038,24 @@ impl SecopyApp {
                 }
                 Task::none()
             }
-            AppEvent::HousekeepingTick => {
-                self.tick_counter = self.tick_counter.wrapping_add(1);
-                if let Ok(purged) = self.storage.purge_expired_items() {
-                    if purged > 0 {
-                        info!(purged, "purged expired sensitive clipboard items");
+            AppEvent::HousekeepingTick {
+                purged_expired,
+                run_sync,
+            } => {
+                if purged_expired > 0 {
+                    info!(
+                        purged = purged_expired,
+                        "purged expired sensitive clipboard items"
+                    );
+                    if self.main_window.is_some() {
                         self.reload_active_tab();
-                        self.sync_tray();
                     }
+                    self.sync_tray();
                 }
-                if self.tick_counter % SYNC_EVERY_N_TICKS == 0 {
+                if run_sync {
                     self.run_background_folder_syncs();
                 }
-                if self.storage.is_vault_unlocked() && self.config.vault_auto_lock_minutes > 0 {
+                if self.vault_unlocked && self.config.vault_auto_lock_minutes > 0 {
                     let timeout = StdDuration::from_secs(self.config.vault_auto_lock_minutes * 60);
                     if self.last_activity.elapsed() >= timeout {
                         self.lock_vault_state("Vault auto-locked due to inactivity.");
@@ -2207,7 +2256,7 @@ impl SecopyApp {
             Ok(t) => t,
             Err(err) => return IpcResponse::err(err),
         };
-        match self.storage.list_items(tab.id, limit) {
+        match self.storage.list_item_summaries(tab.id, limit) {
             Ok(items) => {
                 let mut lines = Vec::with_capacity(items.len());
                 for (i, item) in items.iter().enumerate() {
@@ -2599,6 +2648,10 @@ impl SecopyApp {
                     }
                 } else if !filtered.is_empty() {
                     self.selected_index = (self.selected_index + 1).min(filtered.len() - 1);
+                    if self.selected_index >= self.visible_limit {
+                        self.visible_limit = self.visible_limit.saturating_add(VISIBLE_ITEMS_STEP);
+                        self.ensure_visible_thumbnails();
+                    }
                 }
                 Task::none()
             }
@@ -2666,25 +2719,52 @@ impl SecopyApp {
     fn reload_active_tab(&mut self) {
         self.items = self
             .storage
-            .list_items(self.active_tab_id, MAX_DISPLAY_ITEMS)
+            .list_item_summaries(self.active_tab_id, MAX_DISPLAY_ITEMS)
             .unwrap_or_default();
         self.available_tags = self
             .storage
             .list_tags_in_tab(self.active_tab_id)
             .unwrap_or_default();
 
-        for item in &self.items {
-            if item.kind == ContentKind::Image && !self.image_thumbs.contains_key(&item.id) {
-                if let Some((_, bytes)) = item.primary_image() {
+        // Drop cached thumbnails for items that are no longer in this tab.
+        let active_ids: HashSet<i64> = self.items.iter().map(|i| i.id).collect();
+        self.image_thumbs.retain(|id, _| active_ids.contains(id));
+
+        self.ensure_visible_thumbnails();
+
+        let max_idx = self.filtered_items().len().saturating_sub(1);
+        self.selected_index = self.selected_index.min(max_idx);
+    }
+
+    fn ensure_visible_thumbnails(&mut self) {
+        let missing_ids: Vec<i64> = self
+            .items
+            .iter()
+            .take(self.visible_limit)
+            .filter(|item| {
+                item.kind == ContentKind::Image && !self.image_thumbs.contains_key(&item.id)
+            })
+            .map(|item| item.id)
+            .collect();
+
+        for id in missing_ids {
+            if let Ok(Some(full)) = self.storage.get_item(id) {
+                if let Some((_, bytes)) = full.primary_image() {
                     if let Some(thumb) = build_thumbnail_handle(bytes) {
-                        self.image_thumbs.insert(item.id, thumb);
+                        self.image_thumbs.insert(id, thumb);
                     }
                 }
             }
         }
+    }
 
-        let max_idx = self.filtered_items().len().saturating_sub(1);
-        self.selected_index = self.selected_index.min(max_idx);
+    fn release_ui_cache(&mut self) {
+        self.items.clear();
+        self.items.shrink_to_fit();
+        self.image_thumbs.clear();
+        self.image_thumbs.shrink_to_fit();
+        self.revealed_items.clear();
+        self.visible_limit = INITIAL_VISIBLE_ITEMS;
     }
 
     fn copy_item_to_clipboard(&mut self, item_id: i64) -> Task<Message> {
@@ -2725,6 +2805,9 @@ impl SecopyApp {
             ]);
         }
 
+        self.visible_limit = INITIAL_VISIBLE_ITEMS;
+        self.reload_active_tab();
+
         #[cfg(target_os = "linux")]
         let platform_specific = window::settings::PlatformSpecific {
             application_id: secopy_core::APP_ID.to_string(),
@@ -2753,6 +2836,7 @@ impl SecopyApp {
 
     fn hide_main_window(&mut self) -> Task<Message> {
         if let Some(id) = self.main_window.take() {
+            self.release_ui_cache();
             window::close(id)
         } else {
             Task::none()
@@ -2771,7 +2855,7 @@ impl SecopyApp {
         let recent: Vec<TrayMenuEntry> = self
             .storage
             .default_tab()
-            .and_then(|t| self.storage.list_items(t.id, TRAY_RECENT_COUNT))
+            .and_then(|t| self.storage.list_item_summaries(t.id, TRAY_RECENT_COUNT))
             .unwrap_or_default()
             .into_iter()
             .map(|item| {
@@ -2789,12 +2873,10 @@ impl SecopyApp {
             })
             .collect();
 
-        let has_vault = self.storage.has_vault().unwrap_or(false);
-        let vault_unlocked = self.storage.is_vault_unlocked();
         self.tray.update_state(
             self.config.monitoring_enabled,
-            has_vault,
-            vault_unlocked,
+            self.has_vault,
+            self.vault_unlocked,
             recent,
         );
     }
@@ -2820,8 +2902,8 @@ fn build_thumbnail_handle(raw_bytes: &[u8]) -> Option<iced_image::Handle> {
     Some(iced_image::Handle::from_bytes(out.into_inner()))
 }
 
-fn format_relative_time(ts: DateTime<Utc>) -> String {
-    let secs = (Utc::now() - ts).num_seconds().max(0);
+fn format_relative_time(ts: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let secs = (now - ts).num_seconds().max(0);
     if secs < 60 {
         "now".to_string()
     } else if secs < 3600 {
@@ -2833,8 +2915,8 @@ fn format_relative_time(ts: DateTime<Utc>) -> String {
     }
 }
 
-fn format_expiry_countdown(expires_at: DateTime<Utc>) -> String {
-    let secs = (expires_at - Utc::now()).num_seconds().max(0);
+fn format_expiry_countdown(expires_at: DateTime<Utc>, now: DateTime<Utc>) -> String {
+    let secs = (expires_at - now).num_seconds().max(0);
     if secs < 60 {
         format!("{secs}s")
     } else {

@@ -50,7 +50,7 @@ Most clipboard managers either treat passwords and API tokens like plain text, s
 
 ### Automation & Desktop Integration
 - **Native System Font & Modern Icon-Driven UI:** Automatically resolves your OS UI font (GNOME `gsettings` / `fontconfig`) with crisp SVG toolbar icons, hover tooltips, and Dark/Light themes.
-- **Compact System Tray Daemon:** Closing the window hides Secopy to the tray (`ksni` StatusNotifierItem on Linux) with one-click **Open Secopy**, **Lock/Unlock Vault**, latest clipboard preview, recent history submenu, and capture toggle.
+- **Compact System Tray Daemon:** Closing the window hides Secopy to the tray (`ksni` StatusNotifierItem on Linux) with one-click **Dashboard**, **Lock/Unlock Vault**, latest clipboard preview, recent history submenu, and capture toggle.
 - **Single-Instance IPC & Full CLI:** Launching `secopy` a second time toggles the window; every history action is scriptable from the terminal (with offline SQLite fallback when the daemon isn't running).
 - **Sandboxed Rhai Scripting:** Run automatic on-copy hooks or evaluate inline expressions via `secopy eval`.
 

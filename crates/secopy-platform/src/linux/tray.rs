@@ -68,10 +68,10 @@ impl Tray for SecopyTray {
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let mut items: Vec<MenuItem<Self>> = Vec::with_capacity(9);
 
-        // 1. Brand-first primary controls: Open Secopy & 1-click Vault security toggle.
+        // 1. Brand-first primary controls: Dashboard & 1-click Vault security toggle.
         items.push(
             StandardItem {
-                label: "Open Secopy".to_string(),
+                label: "Dashboard".to_string(),
                 icon_data: ICON_SECOPY.to_vec(),
                 activate: Box::new(|tray: &mut Self| {
                     let _ = tray.tx.send(TrayEvent::ToggleWindow);
@@ -214,7 +214,7 @@ impl Tray for SecopyTray {
 
         items.push(
             StandardItem {
-                label: "Quit Secopy".to_string(),
+                label: "Quit".to_string(),
                 icon_data: ICON_POWER.to_vec(),
                 activate: Box::new(|tray: &mut Self| {
                     let _ = tray.tx.send(TrayEvent::Quit);

@@ -11,8 +11,8 @@ use tracing::{debug, warn};
 use x11rb::connection::Connection;
 use x11rb::protocol::xfixes::{self, ConnectionExt as _, SelectionEventMask};
 use x11rb::protocol::xproto::{
-    Atom, AtomEnum, ConnectionExt as _, EventMask, PropMode, SelectionNotifyEvent,
-    SelectionRequestEvent, Window, WindowClass,
+    Atom, AtomEnum, ClientMessageEvent, ConnectionExt as _, EventMask, PropMode,
+    SelectionNotifyEvent, SelectionRequestEvent, Window, WindowClass,
 };
 use x11rb::protocol::Event;
 use x11rb::rust_connection::RustConnection;
@@ -30,6 +30,7 @@ struct X11Atoms {
     text_plain_utf8: Atom,
     image_png: Atom,
     property: Atom,
+    wake: Atom,
 }
 
 impl X11Atoms {
@@ -49,12 +50,15 @@ impl X11Atoms {
             text_plain_utf8: intern(b"text/plain;charset=utf-8")?,
             image_png: intern(b"image/png")?,
             property: intern(b"SECOPY_SELECTION")?,
+            wake: intern(b"SECOPY_WAKE")?,
         })
     }
 }
 
 pub struct X11ClipboardEngine {
     write_tx: std::sync::mpsc::Sender<ClipboardContent>,
+    helper_window: Window,
+    wake_atom: Atom,
 }
 
 impl ClipboardEngine for X11ClipboardEngine {
@@ -65,7 +69,15 @@ impl ClipboardEngine for X11ClipboardEngine {
     fn set_content(&self, content: &ClipboardContent) -> Result<()> {
         self.write_tx
             .send(content.clone())
-            .map_err(|e| PlatformError::ClipboardOperation(e.to_string()))
+            .map_err(|e| PlatformError::ClipboardOperation(e.to_string()))?;
+
+        // Wake the blocking `wait_for_event()` loop immediately via a lightweight ClientMessage.
+        if let Ok((wake_conn, _)) = RustConnection::connect(None) {
+            let msg = ClientMessageEvent::new(32, self.helper_window, self.wake_atom, [0u32; 5]);
+            let _ = wake_conn.send_event(false, self.helper_window, EventMask::NO_EVENT, msg);
+            let _ = wake_conn.flush();
+        }
+        Ok(())
     }
 
     fn get_current(&self) -> Result<Option<ClipboardContent>> {
@@ -102,6 +114,7 @@ pub fn try_start(
         .map_err(|e| PlatformError::ClipboardUnavailable(e.to_string()))?;
 
     let (write_tx, write_rx) = std::sync::mpsc::channel::<ClipboardContent>();
+    let wake_atom = atoms.wake;
 
     thread::Builder::new()
         .name("secopy-x11-clipboard".to_string())
@@ -109,20 +122,23 @@ pub fn try_start(
             let mut owned_content: Option<ClipboardContent> = None;
             let mut last_seen_hash: Option<String> = None;
 
+            // Block in the kernel until an actual XFixes, Selection, or ClientMessage wake event arrives.
             loop {
-                // Handle any pending write requests from Secopy UI.
-                while let Ok(new_content) = write_rx.try_recv() {
-                    owned_content = Some(new_content);
-                    if let Err(err) =
-                        conn.set_selection_owner(window, atoms.clipboard, x11rb::CURRENT_TIME)
-                    {
-                        warn!(error = %err, "failed to claim X11 CLIPBOARD ownership");
+                match conn.wait_for_event() {
+                    Ok(Event::ClientMessage(ev)) if ev.type_ == atoms.wake => {
+                        while let Ok(new_content) = write_rx.try_recv() {
+                            owned_content = Some(new_content);
+                            if let Err(err) = conn.set_selection_owner(
+                                window,
+                                atoms.clipboard,
+                                x11rb::CURRENT_TIME,
+                            ) {
+                                warn!(error = %err, "failed to claim X11 CLIPBOARD ownership");
+                            }
+                            let _ = conn.flush();
+                        }
                     }
-                    let _ = conn.flush();
-                }
-
-                match conn.poll_for_event() {
-                    Ok(Some(Event::XfixesSelectionNotify(ev))) => {
+                    Ok(Event::XfixesSelectionNotify(ev)) => {
                         if ev.owner == window || ev.owner == x11rb::NONE {
                             continue;
                         }
@@ -142,14 +158,13 @@ pub fn try_start(
                             }
                         }
                     }
-                    Ok(Some(Event::SelectionRequest(req))) => {
+                    Ok(Event::SelectionRequest(req)) => {
                         handle_selection_request(&conn, &atoms, req, owned_content.as_ref());
                     }
-                    Ok(Some(Event::SelectionClear(_))) => {
+                    Ok(Event::SelectionClear(_)) => {
                         owned_content = None;
                     }
-                    Ok(Some(_)) => {}
-                    Ok(None) => thread::sleep(Duration::from_millis(30)),
+                    Ok(_) => {}
                     Err(err) => {
                         warn!(error = %err, "X11 clipboard event loop terminated");
                         return;
@@ -159,7 +174,11 @@ pub fn try_start(
         })
         .map_err(|e| PlatformError::ClipboardUnavailable(e.to_string()))?;
 
-    Ok(Arc::new(X11ClipboardEngine { write_tx }))
+    Ok(Arc::new(X11ClipboardEngine {
+        write_tx,
+        helper_window: window,
+        wake_atom,
+    }))
 }
 
 fn create_helper_window(conn: &RustConnection, screen_num: usize) -> Result<Window> {

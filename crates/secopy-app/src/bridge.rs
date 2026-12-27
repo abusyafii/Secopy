@@ -8,9 +8,11 @@ use iced::Subscription;
 use secopy_core::ClipboardContent;
 use secopy_ipc::IpcRequest;
 use secopy_platform::{PlatformServices, ShortcutEvent, TrayEvent};
+use secopy_storage::Storage;
 use tokio::sync::mpsc;
 
-const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(5);
+const HOUSEKEEPING_INTERVAL: Duration = Duration::from_secs(15);
+const SYNC_EVERY_N_TICKS: u64 = 2; // every 30s (only when a tab has sync_dir)
 
 /// Cloneable wrapper around a single-use `IpcRequest` so it can flow through Iced `Message`.
 #[derive(Debug, Clone)]
@@ -35,7 +37,10 @@ pub enum AppEvent {
     Tray(TrayEvent),
     Shortcut(ShortcutEvent),
     Ipc(SharedIpcRequest),
-    HousekeepingTick,
+    HousekeepingTick {
+        purged_expired: usize,
+        run_sync: bool,
+    },
 }
 
 /// Shared holder allowing Iced's subscription builder to take ownership of the receiver once.
@@ -49,6 +54,7 @@ impl EventBridge {
     pub fn spawn(
         mut services: PlatformServices,
         mut ipc_rx: mpsc::UnboundedReceiver<IpcRequest>,
+        storage: Storage,
         runtime: &tokio::runtime::Handle,
     ) -> Self {
         let (tx, rx) = mpsc::unbounded_channel();
@@ -95,12 +101,33 @@ impl EventBridge {
             }
         });
 
-        // Periodic housekeeping ticker for sensitive item expiration & vault auto-lock.
+        // Smart background housekeeping: runs expiration checks off the GUI thread and
+        // ONLY wakes Iced's UI loop when expired items were purged, the vault is unlocked,
+        // or a tab actually has folder sync configured (0 spurious repaints while idle).
         runtime.spawn(async move {
             let mut interval = tokio::time::interval(HOUSEKEEPING_INTERVAL);
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Skip immediate t=0 tick (boot already purged expired items).
+            interval.tick().await;
+
+            let mut tick_count: u64 = 0;
             loop {
                 interval.tick().await;
-                if tx.send(AppEvent::HousekeepingTick).is_err() {
+                tick_count = tick_count.wrapping_add(1);
+
+                let purged_expired = storage.purge_expired_items().unwrap_or(0);
+                let run_sync = tick_count % SYNC_EVERY_N_TICKS == 0
+                    && storage.has_any_sync_dir().unwrap_or(false);
+                let vault_unlocked = storage.is_vault_unlocked();
+
+                if (purged_expired > 0 || run_sync || vault_unlocked)
+                    && tx
+                        .send(AppEvent::HousekeepingTick {
+                            purged_expired,
+                            run_sync,
+                        })
+                        .is_err()
+                {
                     break;
                 }
             }

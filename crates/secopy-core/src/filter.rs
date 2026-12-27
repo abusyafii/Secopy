@@ -75,27 +75,37 @@ impl ItemFilter {
             return true;
         }
 
-        let mut haystack = item.preview_text.to_lowercase();
-        if let Some(full_text) = item.primary_text() {
-            haystack.push(' ');
-            haystack.push_str(&full_text.to_lowercase());
-        }
-        if let Some(note) = &item.note {
-            haystack.push(' ');
-            haystack.push_str(&note.to_lowercase());
-        }
-        for tag in &item.tags {
-            haystack.push(' ');
-            haystack.push_str(&tag.to_lowercase());
-        }
-        for mime in item.formats.keys() {
-            haystack.push(' ');
-            haystack.push_str(&mime.to_lowercase());
+        let tokens: Vec<String> = trimmed.split_whitespace().map(str::to_lowercase).collect();
+
+        // Fast path: check lightweight metadata fields first before touching full payloads.
+        let preview_lc = item.preview_text.to_lowercase();
+        let note_lc = item.note.as_deref().map(str::to_lowercase);
+        let badge_lc = item.kind.badge_label().to_lowercase();
+
+        let matches_metadata = |tok: &str| {
+            preview_lc.contains(tok)
+                || note_lc.as_deref().is_some_and(|n| n.contains(tok))
+                || item.tags.iter().any(|t| t.to_lowercase().contains(tok))
+                || badge_lc.contains(tok)
+        };
+
+        if tokens.iter().all(|tok| matches_metadata(tok)) {
+            return true;
         }
 
-        trimmed
-            .split_whitespace()
-            .all(|token| haystack.contains(&token.to_lowercase()))
+        if item.formats.is_empty() {
+            return false;
+        }
+
+        let full_text_lc = item.primary_text().map(|s| s.to_lowercase());
+        tokens.iter().all(|tok| {
+            matches_metadata(tok)
+                || full_text_lc.as_deref().is_some_and(|t| t.contains(tok))
+                || item
+                    .formats
+                    .keys()
+                    .any(|mime| mime.to_lowercase().contains(tok))
+        })
     }
 }
 
