@@ -57,6 +57,16 @@ impl ClipboardEngine for WaylandClipboardEngine {
     }
 }
 
+/// Synchronously probes whether the active Wayland compositor exposes
+/// `ext-data-control-v1` or `zwlr_data_control_v1`.
+#[must_use]
+pub fn is_data_control_available() -> bool {
+    matches!(
+        get_mime_types(ClipboardType::Regular, Seat::Unspecified),
+        Ok(_) | Err(PasteError::ClipboardEmpty | PasteError::NoSeats)
+    )
+}
+
 pub fn try_start(
     tx: mpsc::UnboundedSender<ClipboardEvent>,
     last_written_hash: Arc<Mutex<Option<String>>>,

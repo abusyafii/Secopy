@@ -45,9 +45,11 @@ async fn init_clipboard_backend(
     last_written_hash: Arc<Mutex<Option<String>>>,
 ) -> ClipboardHandle {
     let has_wayland = env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    let is_wayland_session = has_wayland
+        || env::var("XDG_SESSION_TYPE").is_ok_and(|s| s.eq_ignore_ascii_case("wayland"));
     let has_x11 = env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
 
-    if has_wayland {
+    if is_wayland_session {
         // 1. Prefer the Secopy GNOME Shell extension on GNOME Wayland when active.
         match clipboard_gnome::try_start(tx.clone(), Arc::clone(&last_written_hash)).await {
             Ok(engine) => return ClipboardHandle::new(engine, last_written_hash),
@@ -55,7 +57,9 @@ async fn init_clipboard_backend(
                 info!(reason = %err, "GNOME clipboard extension not active; checking Wayland data-control");
             }
         }
+    }
 
+    if has_wayland {
         // 2. Try Wayland data-control (ext-data-control-v1 / zwlr_data_control_v1).
         match clipboard_wayland::try_start(tx.clone(), Arc::clone(&last_written_hash)) {
             Ok(engine) => return ClipboardHandle::new(engine, last_written_hash),

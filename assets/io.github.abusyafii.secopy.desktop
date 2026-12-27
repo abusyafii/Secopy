@@ -8,5 +8,5 @@ Terminal=false
 Type=Application
 Categories=Utility;Security;
 Keywords=clipboard;history;vault;encrypted;copy;paste;secopy;
-StartupWMClass=secopy
+StartupWMClass=io.github.abusyafii.secopy
 X-GNOME-UsesNotifications=true

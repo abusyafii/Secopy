@@ -2725,6 +2725,14 @@ impl SecopyApp {
             ]);
         }
 
+        #[cfg(target_os = "linux")]
+        let platform_specific = window::settings::PlatformSpecific {
+            application_id: secopy_core::APP_ID.to_string(),
+            ..Default::default()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let platform_specific = window::settings::PlatformSpecific::default();
+
         #[allow(clippy::cast_precision_loss)]
         let settings = window::Settings {
             size: Size::new(
@@ -2734,6 +2742,7 @@ impl SecopyApp {
             min_size: Some(Size::new(480.0, 380.0)),
             icon: load_window_icon(),
             exit_on_close_request: false,
+            platform_specific,
             ..Default::default()
         };
 

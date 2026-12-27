@@ -27,6 +27,12 @@ fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+
+    #[cfg(target_os = "linux")]
+    if cli.command.is_none() {
+        configure_linux_window_backend();
+    }
+
     let paths = AppPaths::resolve()?;
     paths.ensure_dirs()?;
 
@@ -130,6 +136,27 @@ fn main() -> Result<()> {
         .map_err(|err| anyhow::anyhow!("GUI runtime error: {err}"))?;
 
     Ok(())
+}
+
+/// Selects X11/`XWayland` for the Iced GUI window when running on Wayland compositors
+/// without data-control support (e.g. GNOME/Mutter with `XWayland`) so `iced 0.13`'s
+/// hidden `tiny-skia` boot window stays unmapped (`Visibility::No`) instead of appearing
+/// as a duplicate ghost icon in the desktop dock. Must run before spawning threads.
+#[cfg(target_os = "linux")]
+fn configure_linux_window_backend() {
+    let has_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty())
+        || std::env::var_os("WAYLAND_SOCKET").is_some_and(|v| !v.is_empty());
+    let has_x11 = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+    let force_wayland = std::env::var_os("SECOPY_FORCE_WAYLAND").is_some();
+
+    if has_wayland
+        && has_x11
+        && !force_wayland
+        && !secopy_platform::wayland_data_control_available()
+    {
+        std::env::remove_var("WAYLAND_DISPLAY");
+        std::env::remove_var("WAYLAND_SOCKET");
+    }
 }
 
 fn handle_offline_cli(paths: &AppPaths, cmd: IpcCommand) -> Result<()> {

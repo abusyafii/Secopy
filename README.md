@@ -49,7 +49,8 @@ Most clipboard managers either treat passwords and API tokens like plain text, s
 - **Bidirectional Folder Sync:** Keep any non-encrypted tab in sync with a local directory (encrypted tabs and sensitive items are strictly excluded to prevent plaintext leakage).
 
 ### Automation & Desktop Integration
-- **System Tray Daemon:** Closing the window hides Secopy to the tray (`ksni` StatusNotifierItem on Linux) with quick-copy access to recent non-sensitive entries.
+- **Native System Font & Modern Icon-Driven UI:** Automatically resolves your OS UI font (GNOME `gsettings` / `fontconfig`) with crisp SVG toolbar icons, hover tooltips, and Dark/Light themes.
+- **Compact System Tray Daemon:** Closing the window hides Secopy to the tray (`ksni` StatusNotifierItem on Linux) with one-click **Open Secopy**, **Lock/Unlock Vault**, latest clipboard preview, recent history submenu, and capture toggle.
 - **Single-Instance IPC & Full CLI:** Launching `secopy` a second time toggles the window; every history action is scriptable from the terminal (with offline SQLite fallback when the daemon isn't running).
 - **Sandboxed Rhai Scripting:** Run automatic on-copy hooks or evaluate inline expressions via `secopy eval`.
 
@@ -61,24 +62,33 @@ Most clipboard managers either treat passwords and API tokens like plain text, s
 - **Rust 1.86+** (`rustup` / `cargo`)
 - No C development headers (Qt, GTK, libsqlite, or libdbus) are required — all core dependencies are pure Rust or bundled.
 
-### Build from Source
+### Quick Install on Linux (Recommended)
+
+The bundled [`install.sh`](install.sh) script builds the optimized `--release` binary and installs Secopy for your user account (no `sudo` required) — including the CLI/GUI binary (`~/.local/bin/secopy`), desktop launcher, hicolor app icons, and login autostart (hidden in tray):
 
 ```bash
 git clone https://github.com/abusyafii/Secopy.git
 cd Secopy
-cargo build --release
+./install.sh
 ```
 
-The compiled binary is at `target/release/secopy`.
-
-### Optional: Install Binary, Desktop Launcher & Icon (Linux)
+Useful installer options:
 
 ```bash
-install -Dm755 target/release/secopy ~/.local/bin/secopy
-install -Dm644 assets/icons/secopy.svg ~/.local/share/icons/hicolor/scalable/apps/secopy.svg
-install -Dm644 assets/icons/secopy-128.png ~/.local/share/icons/hicolor/128x128/apps/secopy.png
-install -Dm644 assets/io.github.abusyafii.secopy.desktop ~/.local/share/applications/io.github.abusyafii.secopy.desktop
+./install.sh --no-autostart   # Install without login autostart
+./install.sh --skip-build     # Reinstall existing target/release/secopy without rebuilding
+./install.sh --uninstall      # Remove binary, icons, launcher & autostart (keeps your history/config)
 ```
+
+### Build Manually from Source (Linux / Windows / macOS)
+
+```bash
+git clone https://github.com/abusyafii/Secopy.git
+cd Secopy
+cargo build --release -p secopy-app
+```
+
+The compiled binary is at `target/release/secopy` (or `target/release/secopy.exe` on Windows).
 
 ### Optional: GNOME Wayland Clipboard Extension (GNOME 45–50)
 
@@ -90,7 +100,7 @@ cp assets/gnome-extension/* ~/.local/share/gnome-shell/extensions/secopy-clipboa
 gnome-extensions enable secopy-clipboard@abusyafii.github.io
 ```
 
-> **Tip (GNOME Global Shortcut):** Bind your preferred hotkey (e.g. `Super+Shift+V`) in **GNOME Settings → Keyboard → Custom Shortcuts** to `secopy toggle`.
+> **Tip (GNOME Global Shortcut):** If your desktop session does not expose `org.freedesktop.portal.GlobalShortcuts`, bind your preferred hotkey (e.g. `Super+Shift+V` or `Ctrl+Alt+V`) in **GNOME Settings → Keyboard → Custom Shortcuts** to `~/.local/bin/secopy toggle`.
 
 ---
 

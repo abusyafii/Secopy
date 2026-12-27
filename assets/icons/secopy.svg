@@ -28,16 +28,19 @@
       <stop offset="55%" stop-color="#0D9488"/>
       <stop offset="100%" stop-color="#0284C7"/>
     </linearGradient>
-    <filter id="softShadow" x="-15%" y="-15%" width="130%" height="130%">
-      <feDropShadow dx="0" dy="6" stdDeviation="7" flood-color="#020617" flood-opacity="0.55"/>
-    </filter>
   </defs>
 
   <!-- Obsidian Squircle -->
   <rect x="12" y="12" width="232" height="232" rx="54" fill="url(#bgGrad)" stroke="url(#borderGrad)" stroke-width="3"/>
 
+  <!-- Soft drop shadow (pure SVG 1.1 without feDropShadow for full librsvg/GTK compatibility) -->
+  <g transform="translate(0 7)" opacity="0.42">
+    <path d="M128 214 L60 175 C52 170 52 158 60 153 L128 114 L196 153 C204 158 204 170 196 175 Z" fill="#020617"/>
+    <path d="M128 42 L196 81 C204 86 204 98 196 103 L128 142 L60 103 C52 98 52 86 60 81 Z" fill="#020617"/>
+  </g>
+
   <!-- Layered "S" Isometric Glass Ribbon -->
-  <g filter="url(#softShadow)">
+  <g>
     <!-- Lower card / bottom ribbon base -->
     <path d="M128 214 L60 175 C52 170 52 158 60 153 L128 114 L196 153 C204 158 204 170 196 175 Z"
           fill="url(#botFace)"/>
