@@ -31,6 +31,7 @@ use crate::ui::style;
 const MAX_DISPLAY_ITEMS: usize = 250;
 const TRAY_RECENT_COUNT: usize = 5;
 const SYNC_EVERY_N_TICKS: u64 = 6; // every 30s (6 * 5s tick)
+const APP_ICON_PNG: &[u8] = include_bytes!("../../../../assets/icons/secopy-64.png");
 
 pub struct BootData {
     pub paths: AppPaths,
@@ -136,6 +137,7 @@ pub struct SecopyApp {
     _runtime: tokio::runtime::Runtime,
 
     main_window: Option<window::Id>,
+    app_logo: iced_image::Handle,
     search_input_id: text_input::Id,
     new_tab_input_id: text_input::Id,
     vault_input_id: text_input::Id,
@@ -197,6 +199,7 @@ impl SecopyApp {
             _ipc_guard: data.ipc_guard,
             _runtime: data.runtime,
             main_window: None,
+            app_logo: iced_image::Handle::from_bytes(APP_ICON_PNG),
             search_input_id: text_input::Id::unique(),
             new_tab_input_id: text_input::Id::unique(),
             vault_input_id: text_input::Id::unique(),
@@ -826,6 +829,9 @@ impl SecopyApp {
             .width(Length::Fill);
 
         row![
+            iced_image(self.app_logo.clone())
+                .width(Length::Fixed(28.0))
+                .height(Length::Fixed(28.0)),
             text(APP_NAME).size(18).color(p.accent),
             search,
             button(text(vault_label).size(12).color(vault_color))
@@ -2445,6 +2451,7 @@ impl SecopyApp {
                 self.config.window_height as f32,
             ),
             min_size: Some(Size::new(480.0, 380.0)),
+            icon: load_window_icon(),
             exit_on_close_request: false,
             ..Default::default()
         };
@@ -2497,6 +2504,12 @@ impl SecopyApp {
             warn!(error = %err, "failed to save configuration");
         }
     }
+}
+
+fn load_window_icon() -> Option<window::Icon> {
+    let rgba = image::load_from_memory(APP_ICON_PNG).ok()?.to_rgba8();
+    let (width, height) = rgba.dimensions();
+    window::icon::from_rgba(rgba.into_raw(), width, height).ok()
 }
 
 fn build_thumbnail_handle(raw_bytes: &[u8]) -> Option<iced_image::Handle> {

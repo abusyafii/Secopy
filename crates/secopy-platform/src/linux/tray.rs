@@ -139,42 +139,29 @@ pub async fn spawn_tray(tx: mpsc::UnboundedSender<TrayEvent>) -> TrayHandle {
     }
 }
 
-/// Generates a clean 24x24 ARGB32 clipboard badge icon in memory (zero external icon dependency).
+const TRAY_ICON_SIZE: i32 = 24;
+const TRAY_ICON_RGBA: &[u8] = include_bytes!("../../../../assets/icons/secopy-24.rgba");
+
+/// Builds the 24x24 ARGB32 tray icon from the embedded Secopy Layered "S" artwork.
+/// Desaturates smoothly when clipboard monitoring is paused.
 fn build_tray_icon(monitoring_enabled: bool) -> Icon {
-    const SIZE: i32 = 24;
-    let mut data = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    let mut data = Vec::with_capacity(TRAY_ICON_RGBA.len());
 
-    let (r, g, b) = if monitoring_enabled {
-        (0x10u8, 0xB9u8, 0x81u8) // emerald accent when active
-    } else {
-        (0x64u8, 0x74u8, 0x8Bu8) // muted slate when paused
-    };
-
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let in_border = (2..22).contains(&x) && (3..22).contains(&y);
-            let in_inner = (5..19).contains(&x) && (7..19).contains(&y);
-            let in_clip = (8..16).contains(&x) && (1..6).contains(&y);
-            let in_lines = (7..17).contains(&x) && (y == 10 || y == 13 || (y == 16 && x < 14));
-
-            let pixel = if in_clip {
-                [0xFF, 0xE2, 0xE8, 0xF0]
-            } else if in_lines {
-                [0xFF, 0x0F, 0x17, 0x2A]
-            } else if in_inner {
-                [0xFF, 0xF8, 0xFA, 0xFC]
-            } else if in_border {
-                [0xFF, r, g, b]
-            } else {
-                [0x00, 0x00, 0x00, 0x00]
-            };
-            data.extend_from_slice(&pixel);
+    for rgba in TRAY_ICON_RGBA.chunks_exact(4) {
+        let (r, g, b, a) = (rgba[0], rgba[1], rgba[2], rgba[3]);
+        if monitoring_enabled {
+            data.extend_from_slice(&[a, r, g, b]);
+        } else {
+            // Desaturate and slightly dim when monitoring is paused.
+            let gray = ((u16::from(r) * 77 + u16::from(g) * 150 + u16::from(b) * 29) >> 8) as u8;
+            let muted = gray / 2 + 28;
+            data.extend_from_slice(&[a, muted, muted, muted]);
         }
     }
 
     Icon {
-        width: SIZE,
-        height: SIZE,
+        width: TRAY_ICON_SIZE,
+        height: TRAY_ICON_SIZE,
         data,
     }
 }

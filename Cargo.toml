@@ -16,8 +16,8 @@ edition = "2021"
 rust-version = "1.86"
 license = "GPL-3.0-or-later"
 authors = ["abusyafii"]
-repository = "https://github.com/abusyafii/CPMax"
-description = "Secopy — Modern, secure, keyboard-first clipboard manager written in Rust"
+repository = "https://github.com/abusyafii/Secopy"
+description = "Secopy — Secure, keyboard-first clipboard manager with AES-256-GCM vaults and Rhai automation written in Rust"
 
 [workspace.dependencies]
 aes-gcm = "0.10"

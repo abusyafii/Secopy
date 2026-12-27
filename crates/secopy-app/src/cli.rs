@@ -7,7 +7,7 @@ use secopy_ipc::IpcCommand;
 #[command(
     name = "secopy",
     version,
-    about = "Secopy — Fast, secure, keyboard-first clipboard manager"
+    about = "Secopy — Secure, keyboard-first clipboard manager with AES-256-GCM vaults & Rhai scripting"
 )]
 pub struct Cli {
     /// Start the daemon hidden in the system tray without opening the main window.
