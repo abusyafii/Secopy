@@ -66,6 +66,7 @@ impl ClipboardEngine for DesktopClipboardEngine {
     }
 }
 
+#[allow(clippy::unused_async)]
 pub async fn init_desktop_platform(_toggle_shortcut: &str) -> PlatformServices {
     let (clipboard_tx, clipboard_rx) = mpsc::unbounded_channel();
     let (_tray_tx, tray_rx) = mpsc::unbounded_channel();

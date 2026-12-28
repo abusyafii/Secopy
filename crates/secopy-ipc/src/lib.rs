@@ -149,6 +149,7 @@ impl Drop for IpcServerGuard {
 }
 
 /// Sends a command to a running Secopy instance. Returns `Ok(None)` if no instance is listening.
+#[allow(clippy::unused_async)]
 pub async fn try_send_command(
     socket_path: &Path,
     command: IpcCommand,
@@ -165,6 +166,7 @@ pub async fn try_send_command(
 }
 
 /// Binds the IPC listener for the primary Secopy daemon, removing any stale socket first.
+#[allow(clippy::unused_async)]
 pub async fn start_server(
     socket_path: PathBuf,
 ) -> Result<(IpcServerGuard, mpsc::UnboundedReceiver<IpcRequest>)> {

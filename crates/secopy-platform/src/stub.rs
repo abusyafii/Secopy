@@ -7,7 +7,8 @@ use tracing::warn;
 
 use crate::traits::{ClipboardHandle, NoopClipboard, NoopTray, PlatformServices, TrayHandle};
 
-/// Placeholder platform backend for Windows/macOS targets until native modules are added.
+/// Placeholder platform backend for unsupported OS targets.
+#[allow(clippy::unused_async)]
 pub async fn init_stub_platform(_toggle_shortcut: &str) -> PlatformServices {
     warn!("Native platform backend is not yet implemented for this OS; running with noop services");
     let (_clip_tx, clipboard_rx) = mpsc::unbounded_channel();

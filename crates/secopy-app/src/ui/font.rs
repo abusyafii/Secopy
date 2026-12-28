@@ -15,6 +15,7 @@ pub fn resolve_system_font() -> Font {
     }
 }
 
+#[allow(clippy::unnecessary_wraps)]
 fn detect_system_font_family() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
@@ -73,6 +74,7 @@ fn read_fontconfig_family(alias: &str) -> Option<String> {
 }
 
 /// Extracts the clean family name from a Pango/GNOME font string like `'Ubuntu 11'` or `'Inter Variable Medium 10'`.
+#[cfg(any(target_os = "linux", test))]
 fn parse_pango_font_family(raw: &str) -> Option<String> {
     let stripped = raw.trim().trim_matches('\'').trim_matches('"').trim();
     if stripped.is_empty() {
