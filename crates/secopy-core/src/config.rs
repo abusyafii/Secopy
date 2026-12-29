@@ -27,6 +27,8 @@ pub struct AppConfig {
     pub ignore_whitespace_only: bool,
     pub monitoring_enabled: bool,
     pub hide_on_copy: bool,
+    pub auto_paste: bool,
+    pub expand_snippets: bool,
     pub start_hidden: bool,
     pub theme: ThemeMode,
     /// Global hotkey to summon or dismiss the Quick-Search popup (e.g. `Super+Shift+V`).
@@ -37,6 +39,8 @@ pub struct AppConfig {
     pub window_height: u32,
     pub auto_detect_sensitive: bool,
     pub mask_sensitive_items: bool,
+    pub ignore_password_managers: bool,
+    pub ignored_apps: Vec<String>,
     pub sensitive_ttl_seconds: u64,
     pub vault_auto_lock_minutes: u64,
     pub use_os_keyring: bool,
@@ -92,6 +96,8 @@ impl Default for AppConfig {
             ignore_whitespace_only: true,
             monitoring_enabled: true,
             hide_on_copy: true,
+            auto_paste: false,
+            expand_snippets: true,
             start_hidden: false,
             theme: ThemeMode::Dark,
             toggle_shortcut: DEFAULT_QUICK_SEARCH_SHORTCUT.to_string(),
@@ -99,6 +105,14 @@ impl Default for AppConfig {
             window_height: 540,
             auto_detect_sensitive: true,
             mask_sensitive_items: true,
+            ignore_password_managers: true,
+            ignored_apps: vec![
+                "keepassxc".to_string(),
+                "bitwarden".to_string(),
+                "1password".to_string(),
+                "enpass".to_string(),
+                "seahorse".to_string(),
+            ],
             sensitive_ttl_seconds: 120,
             vault_auto_lock_minutes: 15,
             use_os_keyring: true,
@@ -136,7 +150,18 @@ impl AppConfig {
             ],
             default_max_bytes: self.max_text_bytes.max(self.max_image_bytes),
             ignore_whitespace_only: self.ignore_whitespace_only,
+            ignore_password_manager_hints: self.ignore_password_managers,
         }
+    }
+
+    /// Returns `true` if `app_id` (`WM_CLASS` / desktop app id) matches any entry in `ignored_apps`.
+    #[must_use]
+    pub fn is_app_ignored(&self, app_id: &str) -> bool {
+        let lower = app_id.to_ascii_lowercase();
+        self.ignored_apps.iter().any(|entry| {
+            let needle = entry.trim().to_ascii_lowercase();
+            !needle.is_empty() && lower.contains(&needle)
+        })
     }
 }
 

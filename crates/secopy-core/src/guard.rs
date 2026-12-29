@@ -6,6 +6,15 @@ use serde::{Deserialize, Serialize};
 
 use crate::{ClipboardContent, OWNER_MARKER_MIME};
 
+/// Standard cross-desktop MIME types emitted by password managers (`KeePassXC`, Bitwarden,
+/// 1Password, KDE Klipper, macOS `NSPasteboard`) to signal that clipboard data should not be recorded.
+pub const PASSWORD_MANAGER_HINT_MIMES: &[&str] = &[
+    "x-kde-passwordManagerHint",
+    "application/x-password",
+    "org.nspasteboard.ConcealedType",
+    "org.nspasteboard.TransientType",
+];
+
 /// Per-MIME size limit rule (prefix match, e.g. `"image/"` or `"*"`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MimeLimitRule {
@@ -35,6 +44,7 @@ pub struct ClipboardGuard {
     pub rules: Vec<MimeLimitRule>,
     pub default_max_bytes: usize,
     pub ignore_whitespace_only: bool,
+    pub ignore_password_manager_hints: bool,
 }
 
 impl Default for ClipboardGuard {
@@ -46,6 +56,7 @@ impl Default for ClipboardGuard {
             ],
             default_max_bytes: 20 * 1024 * 1024,
             ignore_whitespace_only: true,
+            ignore_password_manager_hints: true,
         }
     }
 }
@@ -59,10 +70,13 @@ impl ClipboardGuard {
             .map_or(self.default_max_bytes, |rule| rule.max_bytes)
     }
 
-    /// Filters formats by MIME size rules and drops empty or self-owned entries.
+    /// Filters formats by MIME size rules and drops empty, concealed, or self-owned entries.
     #[must_use]
     pub fn sanitize(&self, content: ClipboardContent) -> Option<ClipboardContent> {
         if content.has_owner_marker() {
+            return None;
+        }
+        if self.ignore_password_manager_hints && has_password_manager_hint(&content) {
             return None;
         }
 
@@ -95,6 +109,26 @@ impl ClipboardGuard {
     }
 }
 
+fn has_password_manager_hint(content: &ClipboardContent) -> bool {
+    for (mime, bytes) in &content.formats {
+        if PASSWORD_MANAGER_HINT_MIMES
+            .iter()
+            .any(|hint| mime.eq_ignore_ascii_case(hint))
+        {
+            if mime.eq_ignore_ascii_case("x-kde-passwordManagerHint") {
+                let val = String::from_utf8_lossy(bytes);
+                let trimmed = val.trim();
+                if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("secret") {
+                    return true;
+                }
+            } else {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,6 +143,7 @@ mod tests {
             ],
             default_max_bytes: 16,
             ignore_whitespace_only: true,
+            ignore_password_manager_hints: true,
         };
 
         let mut formats = BTreeMap::new();
@@ -133,5 +168,11 @@ mod tests {
             .formats
             .insert(OWNER_MARKER_MIME.to_string(), b"secopy".to_vec());
         assert!(guard.sanitize(owned).is_none());
+
+        let mut pw_hint = ClipboardContent::from_text("hunter2");
+        pw_hint
+            .formats
+            .insert("x-kde-passwordManagerHint".to_string(), b"secret".to_vec());
+        assert!(guard.sanitize(pw_hint).is_none());
     }
 }

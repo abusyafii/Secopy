@@ -6,6 +6,7 @@ pub mod filter;
 pub mod guard;
 pub mod model;
 pub mod shortcut;
+pub mod transform;
 
 pub const APP_NAME: &str = "Secopy";
 pub const APP_ID: &str = "io.github.abusyafii.secopy";
@@ -20,7 +21,10 @@ pub const MIME_IMAGE_WEBP: &str = "image/webp";
 
 pub use config::{AppConfig, AppPaths, ThemeMode};
 pub use error::{CoreError, Result};
-pub use filter::ItemFilter;
-pub use guard::{ClipboardGuard, MimeLimitRule};
+pub use filter::{fuzzy_match_score, highlight_char_mask, ItemFilter};
+pub use guard::{ClipboardGuard, MimeLimitRule, PASSWORD_MANAGER_HINT_MIMES};
 pub use model::{ClipboardContent, ClipboardItem, ContentKind, Tab};
 pub use shortcut::{HotkeySpec, DEFAULT_QUICK_SEARCH_SHORTCUT};
+pub use transform::{
+    apply_transform, expand_snippet_placeholders, has_snippet_placeholders, TextTransform,
+};

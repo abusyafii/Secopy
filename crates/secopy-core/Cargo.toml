@@ -12,7 +12,9 @@ description = "Core domain models, deduplication, MIME size guard, search filter
 blake3.workspace = true
 chrono.workspace = true
 directories.workspace = true
+rand.workspace = true
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 toml.workspace = true
 

@@ -94,13 +94,60 @@ pub fn root_container(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style {
 pub fn popup_shell(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style {
     let p = palette(mode);
     move |_| container::Style {
-        background: Some(p.bg_base.into()),
+        background: Some(p.bg_surface.into()),
         text_color: Some(p.text_primary),
         border: Border {
-            color: p.border,
+            color: p.border_subtle,
             width: 1.0,
             radius: 0.0.into(),
         },
+        ..Default::default()
+    }
+}
+
+pub fn popup_row_button(
+    mode: ThemeMode,
+    selected: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    let p = palette(mode);
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered);
+        button::Style {
+            background: Some(
+                if selected {
+                    p.bg_elevated
+                } else if hovered {
+                    p.bg_card_hover
+                } else {
+                    Color::TRANSPARENT
+                }
+                .into(),
+            ),
+            text_color: p.text_primary,
+            border: Border {
+                color: if selected {
+                    p.border
+                } else {
+                    Color::TRANSPARENT
+                },
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..Default::default()
+        }
+    }
+}
+
+pub fn popup_tab_pill(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style {
+    let p = palette(mode);
+    move |_| container::Style {
+        background: Some(p.bg_elevated.into()),
+        border: Border {
+            color: p.border_subtle,
+            width: 1.0,
+            radius: 999.0.into(),
+        },
+        text_color: Some(p.text_secondary),
         ..Default::default()
     }
 }

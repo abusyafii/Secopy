@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+pub mod backup;
 pub mod blob;
 pub mod error;
 pub mod sync;
@@ -12,12 +13,13 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use secopy_core::{
-    ClipboardContent, ClipboardItem, ContentKind, ItemFilter, Tab, DEFAULT_TAB_NAME,
-    MIME_TEXT_PLAIN,
+    fuzzy_match_score, ClipboardContent, ClipboardItem, ContentKind, ItemFilter, Tab,
+    DEFAULT_TAB_NAME, MIME_TEXT_PLAIN,
 };
 use secopy_crypto::{EncryptedBlob, VaultEnvelope, VaultSession};
 use tracing::warn;
 
+pub use crate::backup::{export_backup, import_backup, BackupSummary};
 use crate::blob::BlobStore;
 pub use crate::error::{Result, StorageError};
 pub use crate::sync::{sync_tab_with_folder, SyncSummary};
@@ -673,9 +675,10 @@ impl Storage {
             None => load_all_tags(&conn)?,
         };
 
-        let mut results = Vec::with_capacity(limit.min(rows.len()));
-        for (row, tab_name) in rows {
-            if results.len() >= limit {
+        let mut scored_results: Vec<(i32, usize, SearchResult)> =
+            Vec::with_capacity(limit.min(rows.len()));
+        for (order_idx, (row, tab_name)) in rows.into_iter().enumerate() {
+            if tokens.is_empty() && scored_results.len() >= limit {
                 break;
             }
 
@@ -691,6 +694,7 @@ impl Storage {
 
             let kind = ContentKind::from_db_str(&row.kind_str);
             let mut match_snippet: Option<String> = None;
+            let mut relevance_score = if row.is_pinned { 20 } else { 0 };
 
             let item = if row.is_encrypted {
                 let Some(session) = vault_session.as_ref() else {
@@ -701,33 +705,32 @@ impl Storage {
                 let preview_text = content.preview_text(PREVIEW_MAX_CHARS);
 
                 if !tokens.is_empty() {
-                    let meta_hit = matches_metadata_tokens(
+                    if let Some(meta_score) = score_metadata_tokens(
                         &tokens,
                         &preview_text,
                         row.note.as_deref(),
                         &item_tags,
                         &tab_name,
                         kind,
-                    );
-                    if !meta_hit {
+                    ) {
+                        relevance_score += meta_score;
+                    } else {
                         let full_text = content.primary_text().or_else(|| content.primary_html());
                         let Some(full) = full_text else {
                             continue;
                         };
-                        let full_lc = full.to_lowercase();
-                        let full_hit = tokens.iter().all(|tok| {
-                            token_matches_metadata(
-                                tok,
-                                &preview_text,
-                                row.note.as_deref(),
-                                &item_tags,
-                                &tab_name,
-                                kind,
-                            ) || full_lc.contains(tok)
-                        });
-                        if !full_hit {
+                        let Some(full_score) = score_tokens_with_full_text(
+                            &tokens,
+                            &preview_text,
+                            row.note.as_deref(),
+                            &item_tags,
+                            &tab_name,
+                            kind,
+                            &full,
+                        ) else {
                             continue;
-                        }
+                        };
+                        relevance_score += full_score;
                         match_snippet = extract_match_snippet(&full, &tokens, 160);
                     }
                 }
@@ -752,35 +755,34 @@ impl Storage {
                 }
             } else {
                 if !tokens.is_empty() {
-                    let meta_hit = matches_metadata_tokens(
+                    if let Some(meta_score) = score_metadata_tokens(
                         &tokens,
                         &row.preview_text,
                         row.note.as_deref(),
                         &item_tags,
                         &tab_name,
                         kind,
-                    );
-                    if !meta_hit {
+                    ) {
+                        relevance_score += meta_score;
+                    } else {
                         if !matches!(kind, ContentKind::Text | ContentKind::Html) {
                             continue;
                         }
                         let Some(full) = self.load_plain_text_payload(&conn, row.id)? else {
                             continue;
                         };
-                        let full_lc = full.to_lowercase();
-                        let full_hit = tokens.iter().all(|tok| {
-                            token_matches_metadata(
-                                tok,
-                                &row.preview_text,
-                                row.note.as_deref(),
-                                &item_tags,
-                                &tab_name,
-                                kind,
-                            ) || full_lc.contains(tok)
-                        });
-                        if !full_hit {
+                        let Some(full_score) = score_tokens_with_full_text(
+                            &tokens,
+                            &row.preview_text,
+                            row.note.as_deref(),
+                            &item_tags,
+                            &tab_name,
+                            kind,
+                            &full,
+                        ) else {
                             continue;
-                        }
+                        };
+                        relevance_score += full_score;
                         match_snippet = extract_match_snippet(&full, &tokens, 160);
                     }
                 }
@@ -788,14 +790,23 @@ impl Storage {
                 self.hydrate_summary(&conn, row, item_tags, vault_session.as_ref())?
             };
 
-            results.push(SearchResult {
-                item,
-                tab_name,
-                match_snippet,
-            });
+            scored_results.push((
+                relevance_score,
+                order_idx,
+                SearchResult {
+                    item,
+                    tab_name,
+                    match_snippet,
+                },
+            ));
         }
 
-        Ok(results)
+        if !tokens.is_empty() {
+            scored_results.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            scored_results.truncate(limit);
+        }
+
+        Ok(scored_results.into_iter().map(|(_, _, r)| r).collect())
     }
 
     /// Returns `true` if any tab currently has a folder sync directory configured.
@@ -1580,41 +1591,72 @@ fn load_all_tags(conn: &Connection) -> Result<HashMap<i64, Vec<String>>> {
     Ok(map)
 }
 
-fn token_matches_metadata(
+fn score_token_metadata(
     tok: &str,
     preview_text: &str,
     note: Option<&str>,
     tags: &[String],
     tab_name: &str,
     kind: ContentKind,
-) -> bool {
-    preview_text.to_lowercase().contains(tok)
-        || note.is_some_and(|n| n.to_lowercase().contains(tok))
-        || tags.iter().any(|t| t.to_lowercase().contains(tok))
-        || tab_name.to_lowercase().contains(tok)
-        || kind.badge_label().to_lowercase().contains(tok)
+) -> Option<i32> {
+    let mut best: Option<i32> = None;
+    let mut consider = |candidate: Option<i32>| {
+        if let Some(s) = candidate {
+            best = Some(best.map_or(s, |prev| prev.max(s)));
+        }
+    };
+
+    consider(fuzzy_match_score(preview_text, tok));
+    if let Some(n) = note {
+        consider(fuzzy_match_score(n, tok));
+    }
+    for t in tags {
+        consider(fuzzy_match_score(t, tok).map(|s| s + 10));
+    }
+    consider(fuzzy_match_score(tab_name, tok));
+    if kind.badge_label().to_lowercase().contains(tok) {
+        consider(Some(50));
+    }
+    best
 }
 
-fn matches_metadata_tokens(
+fn score_metadata_tokens(
     tokens: &[String],
     preview_text: &str,
     note: Option<&str>,
     tags: &[String],
     tab_name: &str,
     kind: ContentKind,
-) -> bool {
-    let preview_lc = preview_text.to_lowercase();
-    let note_lc = note.map(str::to_lowercase);
-    let tab_lc = tab_name.to_lowercase();
-    let badge_lc = kind.badge_label().to_lowercase();
+) -> Option<i32> {
+    let mut total = 0i32;
+    for tok in tokens {
+        total += score_token_metadata(tok, preview_text, note, tags, tab_name, kind)?;
+    }
+    Some(total)
+}
 
-    tokens.iter().all(|tok| {
-        preview_lc.contains(tok)
-            || note_lc.as_deref().is_some_and(|n| n.contains(tok))
-            || tags.iter().any(|t| t.to_lowercase().contains(tok))
-            || tab_lc.contains(tok)
-            || badge_lc.contains(tok)
-    })
+fn score_tokens_with_full_text(
+    tokens: &[String],
+    preview_text: &str,
+    note: Option<&str>,
+    tags: &[String],
+    tab_name: &str,
+    kind: ContentKind,
+    full_text: &str,
+) -> Option<i32> {
+    let mut total = 0i32;
+    for tok in tokens {
+        let meta = score_token_metadata(tok, preview_text, note, tags, tab_name, kind);
+        let body = fuzzy_match_score(full_text, tok);
+        let best = match (meta, body) {
+            (Some(a), Some(b)) => a.max(b),
+            (Some(a), None) => a,
+            (None, Some(b)) => b,
+            (None, None) => return None,
+        };
+        total += best;
+    }
+    Some(total)
 }
 
 /// Extracts a compact single-line snippet centered around the first matching query token,

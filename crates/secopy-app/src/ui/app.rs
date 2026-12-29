@@ -9,16 +9,17 @@ use chrono::{DateTime, Duration, Utc};
 use iced::event::{self, Event as IcedEvent};
 use iced::keyboard::{self, key::Named, Key, Modifiers};
 use iced::widget::{
-    button, column, container, horizontal_space, image as iced_image, row, scrollable, text,
-    text_editor, text_input, Column, Row,
+    button, column, container, horizontal_space, image as iced_image, rich_text, row, scrollable,
+    span, text, text_editor, text_input, Column, Row,
 };
 use iced::window;
-use iced::{Alignment, Element, Length, Size, Subscription, Task, Theme};
+use iced::{Alignment, Color, Element, Length, Size, Subscription, Task, Theme};
 use image::ImageFormat;
 use secopy_core::model::format_byte_size;
 use secopy_core::{
+    apply_transform, expand_snippet_placeholders, has_snippet_placeholders, highlight_char_mask,
     AppConfig, AppPaths, ClipboardContent, ClipboardGuard, ClipboardItem, ContentKind, HotkeySpec,
-    ItemFilter, Tab, ThemeMode, APP_NAME, DEFAULT_QUICK_SEARCH_SHORTCUT,
+    ItemFilter, Tab, TextTransform, ThemeMode, APP_NAME, DEFAULT_QUICK_SEARCH_SHORTCUT,
 };
 use secopy_crypto::{KeyringStore, SensitiveDetector};
 use secopy_ipc::{IpcCommand, IpcRequest, IpcResponse, IpcServerGuard};
@@ -27,7 +28,7 @@ use secopy_platform::{
     TrayMenuEntry,
 };
 use secopy_script::ScriptEngine;
-use secopy_storage::{sync_tab_with_folder, SearchResult, Storage};
+use secopy_storage::{export_backup, import_backup, sync_tab_with_folder, SearchResult, Storage};
 use tracing::{info, warn};
 
 use crate::bridge::{AppEvent, EventBridge};
@@ -38,8 +39,8 @@ const MAX_DISPLAY_ITEMS: usize = 250;
 const INITIAL_VISIBLE_ITEMS: usize = 40;
 const VISIBLE_ITEMS_STEP: usize = 40;
 const QUICK_SEARCH_LIMIT: usize = 50;
-const QUICK_SEARCH_WIDTH: f32 = 420.0;
-const QUICK_SEARCH_HEIGHT: f32 = 380.0;
+const QUICK_SEARCH_WIDTH: f32 = 520.0;
+const QUICK_SEARCH_HEIGHT: f32 = 290.0;
 const QUICK_SEARCH_OPACITY: f32 = 0.90;
 const QUICK_SEARCH_UNFOCUS_GRACE: StdDuration = StdDuration::from_millis(250);
 const TRAY_RECENT_COUNT: usize = 5;
@@ -73,6 +74,7 @@ pub enum Message {
     QuickSearchCopyItem(i64),
     QuickSearchOpenDashboard,
     ShortcutInputChanged(String),
+    ToggleRecordShortcut,
     SaveShortcutConfig,
     ResetShortcutConfig,
     SearchChanged(String),
@@ -89,6 +91,14 @@ pub enum Message {
     DeleteTab(i64),
     SelectItem(usize),
     CopyItem(i64),
+    CopyItemPlainText(i64),
+    OpenPreview(i64),
+    ClosePreview,
+    SaveImageRequested(i64),
+    SaveImageFilePicked(i64, Option<PathBuf>),
+    ToggleTransformBar(i64),
+    ApplyTransform(i64, TextTransform),
+    CloseTransformBar,
     DeleteItem(i64),
     TogglePinItem(i64),
     StartAddTag(i64),
@@ -112,15 +122,26 @@ pub enum Message {
     ToggleTheme,
     ToggleSettings,
     ToggleHideOnCopy,
+    ToggleAutoPaste,
+    ToggleExpandSnippets,
     ToggleStartHidden,
+    ToggleAutostart,
     ToggleIgnoreWhitespace,
     ToggleAutoDetectSensitive,
     ToggleMaskSensitive,
+    ToggleIgnorePasswordManagers,
     ToggleUseKeyring,
+    IgnoredAppsInputChanged(String),
+    SaveIgnoredApps,
     MaxItemsInputChanged(String),
     SensitiveTtlInputChanged(String),
     VaultAutoLockInputChanged(String),
     SaveNumericSettings,
+    BackupPassphraseChanged(String),
+    StartExportBackup,
+    ExportBackupPicked(Option<PathBuf>),
+    StartImportBackup,
+    ImportBackupPicked(Option<PathBuf>),
     ClearActiveTab,
     SyncDirInputChanged(String),
     BrowseSyncFolder,
@@ -138,7 +159,7 @@ pub enum Message {
     ForgetKeyringPassphrase,
     DismissBanner,
     LoadMoreItems,
-    KeyPressed(Key, Modifiers),
+    KeyPressed(window::Id, Key, Modifiers),
 }
 
 enum EditorState {
@@ -158,6 +179,11 @@ enum MetaEditorState {
     EditingNote { item_id: i64, value: String },
 }
 
+struct PreviewState {
+    item: ClipboardItem,
+    image_handle: Option<iced_image::Handle>,
+}
+
 pub struct SecopyApp {
     paths: AppPaths,
     config: AppConfig,
@@ -171,6 +197,8 @@ pub struct SecopyApp {
     shortcut: ShortcutHandle,
     shortcut_status: ShortcutStatus,
     shortcut_input: String,
+    recording_shortcut: bool,
+    autostart_enabled: bool,
     bridge: EventBridge,
     _ipc_guard: IpcServerGuard,
     _runtime: tokio::runtime::Runtime,
@@ -206,9 +234,14 @@ pub struct SecopyApp {
     visible_limit: usize,
     editor: EditorState,
     meta_editor: MetaEditorState,
+    preview: Option<PreviewState>,
+    transform_item_id: Option<i64>,
     show_settings: bool,
     sync_dir_input: String,
     picking_sync_folder: bool,
+    ignored_apps_input: String,
+    backup_passphrase: String,
+    picking_backup_file: bool,
     max_items_input: String,
     sensitive_ttl_input: String,
     vault_auto_lock_input: String,
@@ -247,6 +280,8 @@ impl SecopyApp {
         let shortcut_status = data.shortcut.status();
         let shortcut_input =
             HotkeySpec::parse_or_default(&data.config.toggle_shortcut).to_display_string();
+        let autostart_enabled = secopy_platform::is_autostart_enabled();
+        let ignored_apps_input = data.config.ignored_apps.join(", ");
         let max_items_input = data.config.max_items_per_tab.to_string();
         let sensitive_ttl_input = data.config.sensitive_ttl_seconds.to_string();
         let vault_auto_lock_input = data.config.vault_auto_lock_minutes.to_string();
@@ -264,6 +299,8 @@ impl SecopyApp {
             shortcut: data.shortcut,
             shortcut_status,
             shortcut_input,
+            recording_shortcut: false,
+            autostart_enabled,
             bridge: data.bridge,
             _ipc_guard: data.ipc_guard,
             _runtime: data.runtime,
@@ -295,9 +332,14 @@ impl SecopyApp {
             visible_limit: INITIAL_VISIBLE_ITEMS,
             editor: EditorState::Closed,
             meta_editor: MetaEditorState::Closed,
+            preview: None,
+            transform_item_id: None,
             show_settings: false,
             sync_dir_input,
             picking_sync_folder: false,
+            ignored_apps_input,
+            backup_passphrase: String::new(),
+            picking_backup_file: false,
             max_items_input,
             sensitive_ttl_input,
             vault_auto_lock_input,
@@ -346,17 +388,35 @@ impl SecopyApp {
 
     pub fn subscription(&self) -> Subscription<Message> {
         let bg = self.bridge.subscription().map(Message::Background);
-        let win_events = event::listen_with(|ev, _status, id| match ev {
+        let ui_events = event::listen_with(|ev, status, id| match ev {
             IcedEvent::Window(window::Event::CloseRequested) => {
                 Some(Message::WindowCloseRequested(id))
             }
             IcedEvent::Window(window::Event::Focused) => Some(Message::WindowFocused(id)),
             IcedEvent::Window(window::Event::Unfocused) => Some(Message::WindowUnfocused(id)),
+            IcedEvent::Keyboard(keyboard::Event::KeyPressed { key, modifiers, .. }) => {
+                let always_forward = matches!(
+                    key.as_ref(),
+                    Key::Named(
+                        Named::Enter
+                            | Named::Escape
+                            | Named::ArrowUp
+                            | Named::ArrowDown
+                            | Named::F2
+                    )
+                ) || modifiers.control()
+                    || modifiers.alt()
+                    || modifiers.logo();
+
+                if status == event::Status::Ignored || always_forward {
+                    Some(Message::KeyPressed(id, key, modifiers))
+                } else {
+                    None
+                }
+            }
             _ => None,
         });
-        let keys =
-            keyboard::on_key_press(|key, modifiers| Some(Message::KeyPressed(key, modifiers)));
-        Subscription::batch([bg, win_events, keys])
+        Subscription::batch([bg, ui_events])
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -457,14 +517,29 @@ impl SecopyApp {
                 Task::batch([close_task, open_task])
             }
             Message::ShortcutInputChanged(val) => {
+                self.recording_shortcut = false;
                 self.shortcut_input = val;
                 Task::none()
             }
+            Message::ToggleRecordShortcut => {
+                self.recording_shortcut = !self.recording_shortcut;
+                if self.recording_shortcut {
+                    self.status_banner = Some(
+                        "Press your desired hotkey combination (e.g. Super+Shift+V), or Esc to cancel."
+                            .to_string(),
+                    );
+                } else {
+                    self.status_banner = None;
+                }
+                Task::none()
+            }
             Message::SaveShortcutConfig => {
+                self.recording_shortcut = false;
                 self.apply_shortcut_input();
                 Task::none()
             }
             Message::ResetShortcutConfig => {
+                self.recording_shortcut = false;
                 self.shortcut_input = DEFAULT_QUICK_SEARCH_SHORTCUT.to_string();
                 self.apply_shortcut_input();
                 Task::none()
@@ -603,9 +678,70 @@ impl SecopyApp {
             }
             Message::SelectItem(idx) => {
                 self.selected_index = idx;
+                self.transform_item_id = None;
                 Task::none()
             }
-            Message::CopyItem(item_id) => self.copy_item_to_clipboard(item_id),
+            Message::CopyItem(item_id) => self.copy_item_with_options(item_id, false, false),
+            Message::CopyItemPlainText(item_id) => {
+                self.copy_item_with_options(item_id, true, false)
+            }
+            Message::OpenPreview(item_id) => self.open_item_preview(item_id),
+            Message::ClosePreview => {
+                self.preview = None;
+                Task::none()
+            }
+            Message::SaveImageRequested(item_id) => {
+                let suggested = format!("secopy-image-{item_id}.png");
+                Task::perform(
+                    secopy_platform::pick_save_file("Save Clipboard Image", suggested),
+                    move |path| Message::SaveImageFilePicked(item_id, path),
+                )
+            }
+            Message::SaveImageFilePicked(item_id, chosen) => {
+                if let Some(path) = chosen {
+                    match self.storage.get_item(item_id) {
+                        Ok(Some(item)) => {
+                            if let Some((_, bytes)) = item.primary_image() {
+                                match std::fs::write(&path, bytes) {
+                                    Ok(()) => {
+                                        self.status_banner =
+                                            Some(format!("Saved image to {}", path.display()));
+                                    }
+                                    Err(err) => {
+                                        self.status_banner =
+                                            Some(format!("Failed to save image: {err}"));
+                                    }
+                                }
+                            } else {
+                                self.status_banner =
+                                    Some("Selected item has no image payload.".to_string());
+                            }
+                        }
+                        Ok(None) => {
+                            self.status_banner = Some("Image item no longer exists.".to_string());
+                        }
+                        Err(err) => {
+                            self.status_banner = Some(format!("Read image failed: {err}"));
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::ToggleTransformBar(item_id) => {
+                if self.transform_item_id == Some(item_id) {
+                    self.transform_item_id = None;
+                } else {
+                    self.transform_item_id = Some(item_id);
+                }
+                Task::none()
+            }
+            Message::ApplyTransform(item_id, transform) => {
+                self.apply_item_transform(item_id, transform)
+            }
+            Message::CloseTransformBar => {
+                self.transform_item_id = None;
+                Task::none()
+            }
             Message::DeleteItem(item_id) => {
                 if let Err(err) = self.storage.delete_item(item_id) {
                     self.status_banner = Some(format!("Delete failed: {err}"));
@@ -832,9 +968,14 @@ impl SecopyApp {
             }
             Message::ToggleSettings => {
                 self.show_settings = !self.show_settings;
+                self.recording_shortcut = false;
                 if self.show_settings {
                     self.show_vault_panel = false;
+                    self.preview = None;
+                    self.transform_item_id = None;
                     self.shortcut_status = self.shortcut.status();
+                    self.autostart_enabled = secopy_platform::is_autostart_enabled();
+                    self.ignored_apps_input = self.config.ignored_apps.join(", ");
                     self.max_items_input = self.config.max_items_per_tab.to_string();
                     self.sensitive_ttl_input = self.config.sensitive_ttl_seconds.to_string();
                     self.vault_auto_lock_input = self.config.vault_auto_lock_minutes.to_string();
@@ -846,9 +987,36 @@ impl SecopyApp {
                 self.save_config();
                 Task::none()
             }
+            Message::ToggleAutoPaste => {
+                self.config.auto_paste = !self.config.auto_paste;
+                self.save_config();
+                Task::none()
+            }
+            Message::ToggleExpandSnippets => {
+                self.config.expand_snippets = !self.config.expand_snippets;
+                self.save_config();
+                Task::none()
+            }
             Message::ToggleStartHidden => {
                 self.config.start_hidden = !self.config.start_hidden;
                 self.save_config();
+                Task::none()
+            }
+            Message::ToggleAutostart => {
+                let next = !self.autostart_enabled;
+                match secopy_platform::set_autostart_enabled(next) {
+                    Ok(()) => {
+                        self.autostart_enabled = next;
+                        self.status_banner = Some(if next {
+                            "Enabled automatic launch on login.".to_string()
+                        } else {
+                            "Disabled automatic launch on login.".to_string()
+                        });
+                    }
+                    Err(err) => {
+                        self.status_banner = Some(format!("Autostart error: {err}"));
+                    }
+                }
                 Task::none()
             }
             Message::ToggleIgnoreWhitespace => {
@@ -867,10 +1035,118 @@ impl SecopyApp {
                 self.save_config();
                 Task::none()
             }
+            Message::ToggleIgnorePasswordManagers => {
+                self.config.ignore_password_managers = !self.config.ignore_password_managers;
+                self.guard = self.config.build_guard();
+                self.save_config();
+                Task::none()
+            }
             Message::ToggleUseKeyring => {
                 self.config.use_os_keyring = !self.config.use_os_keyring;
                 self.save_to_keyring = self.config.use_os_keyring;
                 self.save_config();
+                Task::none()
+            }
+            Message::IgnoredAppsInputChanged(val) => {
+                self.ignored_apps_input = val;
+                Task::none()
+            }
+            Message::SaveIgnoredApps => {
+                self.config.ignored_apps = self
+                    .ignored_apps_input
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .collect();
+                self.ignored_apps_input = self.config.ignored_apps.join(", ");
+                self.save_config();
+                self.status_banner = Some(format!(
+                    "Saved {} ignored application rule(s).",
+                    self.config.ignored_apps.len()
+                ));
+                Task::none()
+            }
+            Message::BackupPassphraseChanged(val) => {
+                self.backup_passphrase = val;
+                Task::none()
+            }
+            Message::StartExportBackup => {
+                if self.picking_backup_file {
+                    return Task::none();
+                }
+                self.picking_backup_file = true;
+                Task::perform(
+                    secopy_platform::pick_save_file("Export Secopy Backup", "secopy-backup.json"),
+                    Message::ExportBackupPicked,
+                )
+            }
+            Message::ExportBackupPicked(chosen) => {
+                self.picking_backup_file = false;
+                if let Some(path) = chosen {
+                    let pass = if self.backup_passphrase.trim().is_empty() {
+                        None
+                    } else {
+                        Some(self.backup_passphrase.as_str())
+                    };
+                    match export_backup(&self.storage, &path, pass) {
+                        Ok(summary) => {
+                            self.backup_passphrase.clear();
+                            let kind = if summary.encrypted {
+                                "encrypted"
+                            } else {
+                                "plain JSON"
+                            };
+                            self.status_banner = Some(format!(
+                                "Exported {} item(s) across {} tab(s) ({kind}) to {}.",
+                                summary.items,
+                                summary.tabs,
+                                path.display()
+                            ));
+                        }
+                        Err(err) => {
+                            self.status_banner = Some(format!("Export failed: {err}"));
+                        }
+                    }
+                }
+                Task::none()
+            }
+            Message::StartImportBackup => {
+                if self.picking_backup_file {
+                    return Task::none();
+                }
+                self.picking_backup_file = true;
+                Task::perform(
+                    secopy_platform::pick_open_file("Import Secopy Backup"),
+                    Message::ImportBackupPicked,
+                )
+            }
+            Message::ImportBackupPicked(chosen) => {
+                self.picking_backup_file = false;
+                if let Some(path) = chosen {
+                    let pass = if self.backup_passphrase.trim().is_empty() {
+                        None
+                    } else {
+                        Some(self.backup_passphrase.as_str())
+                    };
+                    match import_backup(&self.storage, &path, pass, self.config.max_items_per_tab) {
+                        Ok(summary) => {
+                            self.backup_passphrase.clear();
+                            self.tabs = self.storage.list_tabs().unwrap_or_default();
+                            self.reload_active_tab();
+                            self.sync_tray();
+                            self.status_banner = Some(format!(
+                                "Imported {} item(s) across {} tab(s).",
+                                summary.items, summary.tabs
+                            ));
+                        }
+                        Err(err) => {
+                            self.status_banner = Some(format!(
+                                "Import failed (check backup passphrase if encrypted): {err}"
+                            ));
+                        }
+                    }
+                }
                 Task::none()
             }
             Message::MaxItemsInputChanged(val) => {
@@ -1077,7 +1353,9 @@ impl SecopyApp {
                 self.ensure_visible_thumbnails();
                 Task::none()
             }
-            Message::KeyPressed(key, modifiers) => self.handle_key_press(&key, modifiers),
+            Message::KeyPressed(win_id, key, modifiers) => {
+                self.handle_key_press(win_id, &key, modifiers)
+            }
         }
     }
 
@@ -1141,6 +1419,8 @@ impl SecopyApp {
 
         if self.show_settings {
             body = body.push(self.view_settings_panel(&p));
+        } else if self.preview.is_some() {
+            body = body.push(self.view_preview_panel(&p));
         } else {
             let filtered = self.filtered_items();
 
@@ -1154,6 +1434,10 @@ impl SecopyApp {
 
             if !matches!(self.editor, EditorState::Closed) {
                 body = body.push(self.view_editor_panel(&p));
+            }
+
+            if let Some(transform_id) = self.transform_item_id {
+                body = body.push(self.view_transform_bar(&p, transform_id));
             }
 
             if self.is_active_tab_locked() {
@@ -1816,10 +2100,32 @@ impl SecopyApp {
                     Message::ToggleHideOnCopy,
                 ),
                 toggle_chip(
+                    Icon::Copy,
+                    "Auto-paste",
+                    self.config.auto_paste,
+                    Message::ToggleAutoPaste,
+                ),
+                toggle_chip(
+                    Icon::Wand,
+                    "Expand {{snippets}}",
+                    self.config.expand_snippets,
+                    Message::ToggleExpandSnippets,
+                ),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+            row![
+                toggle_chip(
                     Icon::Play,
                     "Start in tray",
                     self.config.start_hidden,
                     Message::ToggleStartHidden,
+                ),
+                toggle_chip(
+                    Icon::ExternalLink,
+                    "Launch on login",
+                    self.autostart_enabled,
+                    Message::ToggleAutostart,
                 ),
                 toggle_chip(
                     Icon::FileText,
@@ -1882,6 +2188,11 @@ impl SecopyApp {
         .spacing(7);
 
         // 2. Global Quick-Search Hotkey
+        let hotkey_placeholder = if self.recording_shortcut {
+            "Press hotkey combination now (Esc to cancel)…"
+        } else {
+            "Super+Shift+V"
+        };
         let hotkey_section = column![
             row![
                 text("Quick-Search Hotkey")
@@ -1906,13 +2217,36 @@ impl SecopyApp {
             .align_y(Alignment::Center),
             row![
                 glyph(Icon::Keyboard, 14.0, p.text_muted),
-                text_input("Super+Shift+V", &self.shortcut_input)
-                    .on_input(Message::ShortcutInputChanged)
-                    .on_submit(Message::SaveShortcutConfig)
-                    .padding([5, 9])
-                    .size(12)
-                    .style(style::modern_input(mode))
-                    .width(Length::Fill),
+                text_input(
+                    hotkey_placeholder,
+                    if self.recording_shortcut {
+                        ""
+                    } else {
+                        &self.shortcut_input
+                    }
+                )
+                .on_input(Message::ShortcutInputChanged)
+                .on_submit(Message::SaveShortcutConfig)
+                .padding([5, 9])
+                .size(12)
+                .style(style::modern_input(mode))
+                .width(Length::Fill),
+                icon_btn(
+                    mode,
+                    Icon::CircleDot,
+                    if self.recording_shortcut {
+                        "Recording… press any modifier + key (Esc to cancel)"
+                    } else {
+                        "Record hotkey from keyboard"
+                    },
+                    if self.recording_shortcut {
+                        IconTone::Danger
+                    } else {
+                        IconTone::Ghost
+                    },
+                    14.0,
+                    Message::ToggleRecordShortcut,
+                ),
                 icon_btn(
                     mode,
                     Icon::Check,
@@ -1943,7 +2277,7 @@ impl SecopyApp {
             row![
                 toggle_chip(
                     Icon::Shield,
-                    "Auto-detect secrets",
+                    "Auto-detect",
                     self.config.auto_detect_sensitive,
                     Message::ToggleAutoDetectSensitive,
                 ),
@@ -1954,6 +2288,12 @@ impl SecopyApp {
                     Message::ToggleMaskSensitive,
                 ),
                 toggle_chip(
+                    Icon::Lock,
+                    "Password hints",
+                    self.config.ignore_password_managers,
+                    Message::ToggleIgnorePasswordManagers,
+                ),
+                toggle_chip(
                     Icon::Key,
                     "OS Keyring",
                     self.config.use_os_keyring,
@@ -1962,8 +2302,28 @@ impl SecopyApp {
             ]
             .spacing(6)
             .align_y(Alignment::Center),
+            row![
+                text("Ignored apps").size(11).color(p.text_muted),
+                text_input("keepassxc, bitwarden, 1password…", &self.ignored_apps_input)
+                    .on_input(Message::IgnoredAppsInputChanged)
+                    .on_submit(Message::SaveIgnoredApps)
+                    .padding([5, 9])
+                    .size(12)
+                    .style(style::modern_input(mode))
+                    .width(Length::Fill),
+                icon_btn(
+                    mode,
+                    Icon::Check,
+                    "Save ignored applications list",
+                    IconTone::Accent,
+                    13.0,
+                    Message::SaveIgnoredApps,
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
         ]
-        .spacing(6);
+        .spacing(7);
 
         // 4. Folder Sync (Active Tab)
         let sync_body: Element<'_, Message> = if active_is_encrypted {
@@ -2052,7 +2412,44 @@ impl SecopyApp {
         ]
         .spacing(6);
 
-        // 5. Automation (Rhai Scripts)
+        // 5. Backup & Restore
+        let backup_section = column![
+            text("Backup & Restore").size(11.5).color(p.text_secondary),
+            row![
+                glyph(Icon::Key, 14.0, p.text_muted),
+                text_input(
+                    "Optional passphrase (leave empty for plain JSON)…",
+                    &self.backup_passphrase
+                )
+                .secure(true)
+                .on_input(Message::BackupPassphraseChanged)
+                .padding([5, 9])
+                .size(12)
+                .style(style::modern_input(mode))
+                .width(Length::Fill),
+                icon_btn(
+                    mode,
+                    Icon::Download,
+                    "Export backup archive…",
+                    IconTone::Accent,
+                    14.0,
+                    Message::StartExportBackup,
+                ),
+                icon_btn(
+                    mode,
+                    Icon::Upload,
+                    "Import backup archive…",
+                    IconTone::Ghost,
+                    14.0,
+                    Message::StartImportBackup,
+                ),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(6);
+
+        // 6. Automation (Rhai Scripts)
         let scripts_section = row![
             column![
                 text("Rhai Automation").size(11.5).color(p.text_secondary),
@@ -2080,6 +2477,8 @@ impl SecopyApp {
             security_section,
             divider(),
             sync_section,
+            divider(),
+            backup_section,
             divider(),
             scripts_section,
         ]
@@ -2151,6 +2550,141 @@ impl SecopyApp {
             .into()
     }
 
+    fn view_preview_panel(&self, p: &style::Palette) -> Element<'_, Message> {
+        let mode = self.config.theme;
+        let Some(preview) = &self.preview else {
+            return column![].into();
+        };
+        let item = &preview.item;
+
+        let mut header = row![
+            glyph(Icon::Maximize, 15.0, p.accent),
+            text(format!(
+                "Preview · {} · {}",
+                item.kind.badge_label(),
+                format_byte_size(item.byte_size)
+            ))
+            .size(13)
+            .color(p.text_primary),
+            horizontal_space(),
+            icon_btn(
+                mode,
+                Icon::Copy,
+                "Copy item (Enter)",
+                IconTone::Accent,
+                14.0,
+                Message::CopyItem(item.id),
+            ),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        if item.kind == ContentKind::Image {
+            header = header.push(icon_btn(
+                mode,
+                Icon::Download,
+                "Save image to file…",
+                IconTone::Ghost,
+                14.0,
+                Message::SaveImageRequested(item.id),
+            ));
+        } else {
+            header = header.push(icon_btn(
+                mode,
+                Icon::Type,
+                "Copy as Plain Text (Shift+Enter)",
+                IconTone::Ghost,
+                14.0,
+                Message::CopyItemPlainText(item.id),
+            ));
+        }
+
+        header = header.push(icon_btn(
+            mode,
+            Icon::X,
+            "Close preview (Esc)",
+            IconTone::Ghost,
+            14.0,
+            Message::ClosePreview,
+        ));
+
+        let body: Element<'_, Message> = if let Some(handle) = &preview.image_handle {
+            container(
+                iced_image(handle.clone())
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .content_fit(iced::ContentFit::Contain),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into()
+        } else {
+            let full = item
+                .primary_text()
+                .or_else(|| item.as_content().primary_html())
+                .unwrap_or_else(|| item.preview_text.clone());
+            scrollable(
+                container(text(full).size(13).color(p.text_primary))
+                    .width(Length::Fill)
+                    .padding([6, 8]),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .into()
+        };
+
+        let panel = column![header, body].spacing(10).height(Length::Fill);
+
+        container(panel)
+            .padding([12, 14])
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(style::surface_container(mode))
+            .into()
+    }
+
+    fn view_transform_bar(&self, p: &style::Palette, item_id: i64) -> Element<'_, Message> {
+        let mode = self.config.theme;
+        let mut bar = Row::new()
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .push(glyph(Icon::Wand, 14.0, p.accent))
+            .push(text("Transform & Copy:").size(11.5).color(p.text_secondary));
+
+        for transform in [
+            TextTransform::Trim,
+            TextTransform::Uppercase,
+            TextTransform::Lowercase,
+            TextTransform::SingleLine,
+            TextTransform::PrettyJson,
+            TextTransform::StripUrlTracking,
+        ] {
+            bar = bar.push(
+                button(text(transform.label()).size(11.5))
+                    .padding([4, 9])
+                    .style(style::setting_toggle_chip(mode, false))
+                    .on_press(Message::ApplyTransform(item_id, transform)),
+            );
+        }
+
+        bar = bar.push(horizontal_space()).push(icon_btn(
+            mode,
+            Icon::X,
+            "Close transform bar (Esc)",
+            IconTone::Ghost,
+            13.0,
+            Message::CloseTransformBar,
+        ));
+
+        container(bar)
+            .padding([8, 12])
+            .width(Length::Fill)
+            .style(style::surface_container(mode))
+            .into()
+    }
+
     fn view_item_list<'a>(
         &'a self,
         p: &style::Palette,
@@ -2198,6 +2732,13 @@ impl SecopyApp {
 
             if item.is_pinned {
                 meta_row = meta_row.push(glyph(Icon::Pin, 12.0, p.info));
+                if self.config.expand_snippets && has_snippet_placeholders(&item.preview_text) {
+                    meta_row = meta_row.push(
+                        container(text("SNIPPET").size(9.5))
+                            .padding([1, 6])
+                            .style(style::pill_badge(p.accent)),
+                    );
+                }
             }
             if item.is_encrypted {
                 meta_row = meta_row.push(glyph(Icon::Lock, 12.0, p.accent));
@@ -2250,6 +2791,49 @@ impl SecopyApp {
                         13.0,
                         Message::CopyItem(item.id),
                     ))
+                    .push(icon_btn(
+                        mode,
+                        Icon::Maximize,
+                        "Full preview (Ctrl+Space)",
+                        IconTone::Ghost,
+                        13.0,
+                        Message::OpenPreview(item.id),
+                    ));
+
+                if item.kind == ContentKind::Image {
+                    meta_row = meta_row.push(icon_btn(
+                        mode,
+                        Icon::Download,
+                        "Save image as…",
+                        IconTone::Ghost,
+                        13.0,
+                        Message::SaveImageRequested(item.id),
+                    ));
+                } else {
+                    meta_row = meta_row
+                        .push(icon_btn(
+                            mode,
+                            Icon::Type,
+                            "Copy as Plain Text (Shift+Enter)",
+                            IconTone::Ghost,
+                            13.0,
+                            Message::CopyItemPlainText(item.id),
+                        ))
+                        .push(icon_btn(
+                            mode,
+                            Icon::Wand,
+                            "Quick Transform (Trim, JSON, Clean URL…)",
+                            if self.transform_item_id == Some(item.id) {
+                                IconTone::Active
+                            } else {
+                                IconTone::Ghost
+                            },
+                            13.0,
+                            Message::ToggleTransformBar(item.id),
+                        ));
+                }
+
+                meta_row = meta_row
                     .push(icon_btn(
                         mode,
                         if item.is_pinned {
@@ -2343,10 +2927,21 @@ impl SecopyApp {
                         .content_fit(iced::ContentFit::Contain),
                 );
             } else if let Some(snippet) = self.main_match_snippets.get(&item.id) {
-                card_content = card_content.push(text(snippet).size(13.5).color(p.text_primary));
+                card_content = card_content.push(highlighted_text(
+                    snippet.clone(),
+                    &self.filter.query,
+                    13.5,
+                    p.text_primary,
+                    p.accent,
+                ));
             } else {
-                card_content =
-                    card_content.push(text(&item.preview_text).size(13.5).color(p.text_primary));
+                card_content = card_content.push(highlighted_text(
+                    item.preview_text.clone(),
+                    &self.filter.query,
+                    13.5,
+                    p.text_primary,
+                    p.accent,
+                ));
             }
 
             if let Some(note) = &item.note {
@@ -2441,10 +3036,10 @@ impl SecopyApp {
 
         let strip = row![
             hint("Enter", "Copy"),
-            hint("Up/Down", "Navigate"),
+            hint("Shift+Enter", "Plain"),
+            hint("Ctrl+Space", "Preview"),
             hint("Ctrl+1-9", "Quick"),
             hint("F2", "Edit"),
-            hint("Del", "Remove"),
             hint("Esc", "Hide"),
         ]
         .spacing(12)
@@ -2459,18 +3054,31 @@ impl SecopyApp {
 
     fn view_quick_search(&self, p: &style::Palette) -> Element<'_, Message> {
         let mode = self.config.theme;
+        let default_tab_name = self
+            .tabs
+            .iter()
+            .find(|t| t.is_default)
+            .map_or(secopy_core::DEFAULT_TAB_NAME, |t| t.name.as_str());
 
         let mut search_row = row![
-            glyph(Icon::Search, 14.0, p.text_muted),
-            text_input("Search clipboard…", &self.quick_search_query)
+            button(
+                iced_image(self.app_logo.clone())
+                    .width(Length::Fixed(22.0))
+                    .height(Length::Fixed(22.0)),
+            )
+            .padding(3)
+            .style(style::icon_button(mode, IconTone::Ghost))
+            .on_press(Message::QuickSearchOpenDashboard),
+            glyph(Icon::Search, 15.0, p.accent),
+            text_input("Search clipboard history…", &self.quick_search_query)
                 .id(self.quick_search_input_id.clone())
                 .on_input(Message::QuickSearchQueryChanged)
-                .padding([5, 4])
-                .size(13)
+                .padding([6, 4])
+                .size(14)
                 .style(style::borderless_input(mode))
                 .width(Length::Fill),
         ]
-        .spacing(6)
+        .spacing(8)
         .align_y(Alignment::Center);
 
         if !self.quick_search_query.is_empty() {
@@ -2482,50 +3090,127 @@ impl SecopyApp {
             );
         }
 
-        let search_box = container(search_row)
-            .padding([2, 8])
-            .width(Length::Fill)
-            .style(style::search_box_container(mode));
+        let count_text = format!("{}", self.quick_search_results.len());
+        search_row = search_row.push(
+            container(text(count_text).size(10.5))
+                .padding([2, 7])
+                .style(style::keycap_badge(mode)),
+        );
+
+        let search_header = container(search_row).padding([8, 12]).width(Length::Fill);
+
+        let divider = || -> Element<'_, Message> {
+            container(horizontal_space())
+                .width(Length::Fill)
+                .height(Length::Fixed(1.0))
+                .style(style::section_divider(mode))
+                .into()
+        };
 
         let list_section: Element<'_, Message> = if self.quick_search_results.is_empty() {
             let msg = if self.quick_search_query.trim().is_empty() {
-                "Clipboard is empty."
+                "Clipboard is empty — copy anything to capture it."
             } else {
-                "No matches."
+                "No matching items found."
             };
-            container(text(msg).size(12).color(p.text_muted))
+            container(text(msg).size(12.5).color(p.text_muted))
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .center_x(Length::Fill)
                 .center_y(Length::Fill)
                 .into()
         } else {
-            let mut list = Column::new().spacing(4).width(Length::Fill);
+            let now = Utc::now();
+            let mut list = Column::new().spacing(3).padding([6, 8]).width(Length::Fill);
 
             for (idx, entry) in self.quick_search_results.iter().enumerate() {
                 let item = &entry.item;
                 let selected = idx == self.quick_search_selected;
                 let is_masked = item.is_sensitive && self.config.mask_sensitive_items;
 
-                let content: Element<'_, Message> = if is_masked {
-                    text("••••••••••••••").size(12.5).color(p.warning).into()
-                } else if let Some(handle) = self.quick_search_thumbs.get(&item.id) {
-                    iced_image(handle.clone())
-                        .height(Length::Fixed(48.0))
-                        .content_fit(iced::ContentFit::Contain)
-                        .into()
-                } else {
-                    let raw = entry.match_snippet.as_deref().unwrap_or(&item.preview_text);
-                    text(compact_popup_preview(raw, 110))
-                        .size(12.5)
-                        .color(p.text_primary)
-                        .into()
+                let (kind_icon, icon_color) = match item.kind {
+                    ContentKind::Text => (Icon::FileText, p.accent),
+                    ContentKind::Image => (Icon::Image, p.info),
+                    ContentKind::Html => (Icon::Code, p.purple),
+                    ContentKind::Other => (Icon::Layers, p.text_muted),
                 };
 
-                let card = button(content)
-                    .padding([6, 10])
+                let mut row_content = Row::new().spacing(8).align_y(Alignment::Center);
+
+                if idx < 9 {
+                    row_content = row_content.push(
+                        container(text(format!("{}", idx + 1)).size(10))
+                            .padding([1, 5])
+                            .style(style::keycap_badge(mode)),
+                    );
+                }
+
+                row_content = row_content.push(glyph(kind_icon, 13.5, icon_color));
+
+                if item.is_pinned {
+                    row_content = row_content.push(glyph(Icon::Pin, 11.5, p.info));
+                }
+
+                let main_body: Element<'_, Message> = if is_masked {
+                    text("••••••••••••••  (sensitive)")
+                        .size(12.5)
+                        .color(p.warning)
+                        .width(Length::Fill)
+                        .into()
+                } else if let Some(handle) = self.quick_search_thumbs.get(&item.id) {
+                    row![
+                        iced_image(handle.clone())
+                            .height(Length::Fixed(36.0))
+                            .content_fit(iced::ContentFit::Contain),
+                        text(format!("Image · {}", format_byte_size(item.byte_size)))
+                            .size(11.5)
+                            .color(p.text_secondary),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center)
                     .width(Length::Fill)
-                    .style(style::card_button(mode, selected))
+                    .into()
+                } else {
+                    let raw = entry.match_snippet.as_deref().unwrap_or(&item.preview_text);
+                    container(highlighted_text(
+                        compact_popup_preview(raw, 88),
+                        &self.quick_search_query,
+                        12.5,
+                        p.text_primary,
+                        p.accent,
+                    ))
+                    .width(Length::Fill)
+                    .into()
+                };
+
+                row_content = row_content.push(main_body);
+
+                if entry.tab_name != default_tab_name {
+                    row_content = row_content.push(
+                        container(text(&entry.tab_name).size(10))
+                            .padding([1, 6])
+                            .style(style::popup_tab_pill(mode)),
+                    );
+                }
+
+                row_content = row_content.push(
+                    text(format_relative_time(item.updated_at, now))
+                        .size(10.5)
+                        .color(p.text_muted),
+                );
+
+                if selected {
+                    row_content = row_content.push(
+                        container(glyph(Icon::CornerDownLeft, 11.5, p.accent))
+                            .padding([3, 6])
+                            .style(style::pill_badge(p.accent)),
+                    );
+                }
+
+                let card = button(row_content)
+                    .padding([7, 10])
+                    .width(Length::Fill)
+                    .style(style::popup_row_button(mode, selected))
                     .on_press(Message::QuickSearchCopyItem(item.id));
 
                 list = list.push(card);
@@ -2538,7 +3223,35 @@ impl SecopyApp {
                 .into()
         };
 
-        let body = column![search_box, list_section].spacing(6).padding(8);
+        let footer_hint = |key: &'static str, label: &'static str| -> Element<'static, Message> {
+            row![
+                container(text(key).size(9.5))
+                    .padding([1, 5])
+                    .style(style::keycap_badge(mode)),
+                text(label).size(10).color(p.text_muted),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center)
+            .into()
+        };
+
+        let footer = container(
+            row![
+                footer_hint("Enter", "Copy"),
+                footer_hint("Shift+Enter", "Plain"),
+                footer_hint("Up/Down", "Select"),
+                footer_hint("Esc", "Close"),
+            ]
+            .spacing(12)
+            .align_y(Alignment::Center),
+        )
+        .padding([6, 12])
+        .width(Length::Fill)
+        .center_x(Length::Fill);
+
+        let body = column![search_header, divider(), list_section, footer]
+            .width(Length::Fill)
+            .height(Length::Fill);
 
         container(body)
             .width(Length::Fill)
@@ -2552,6 +3265,14 @@ impl SecopyApp {
             AppEvent::ClipboardChanged(content) => {
                 if !self.config.monitoring_enabled {
                     return Task::none();
+                }
+                if !self.config.ignored_apps.is_empty() {
+                    if let Some(app_id) = secopy_platform::active_window_app_id() {
+                        if self.config.is_app_ignored(&app_id) {
+                            info!(%app_id, "skipping clipboard capture from ignored application");
+                            return Task::none();
+                        }
+                    }
                 }
                 let Some(mut sanitized) = self.guard.sanitize(content) else {
                     return Task::none();
@@ -2637,7 +3358,7 @@ impl SecopyApp {
                     }
                 }
                 TrayEvent::ToggleMonitoring => self.update(Message::ToggleMonitoring),
-                TrayEvent::SelectRecentItem(id) => self.copy_item_to_clipboard(id),
+                TrayEvent::SelectRecentItem(id) => self.copy_item_with_options(id, false, false),
                 TrayEvent::Quit => iced::exit(),
             },
             AppEvent::Shortcut(ShortcutEvent::ToggleQuickSearch) => {
@@ -3197,6 +3918,8 @@ impl SecopyApp {
         self.quick_search_thumbs.clear();
         self.editor = EditorState::Closed;
         self.meta_editor = MetaEditorState::Closed;
+        self.preview = None;
+        self.transform_item_id = None;
         self.status_banner = Some(banner.to_string());
         self.reload_active_tab();
         if self.quick_search_window.is_some() {
@@ -3232,10 +3955,13 @@ impl SecopyApp {
         is_tab_encrypted && !self.vault_unlocked
     }
 
-    fn handle_key_press(&mut self, key: &Key, modifiers: Modifiers) -> Task<Message> {
-        let quick_search_active = self.quick_search_window.is_some()
-            && (self.focused_window == self.quick_search_window || self.main_window.is_none());
-        if quick_search_active {
+    fn handle_key_press(
+        &mut self,
+        window_id: window::Id,
+        key: &Key,
+        modifiers: Modifiers,
+    ) -> Task<Message> {
+        if self.quick_search_window == Some(window_id) {
             return self.handle_quick_search_key_press(key, modifiers);
         }
 
@@ -3260,15 +3986,40 @@ impl SecopyApp {
             return Task::none();
         }
         if self.show_settings {
+            if self.recording_shortcut {
+                if *key == Key::Named(Named::Escape) {
+                    self.recording_shortcut = false;
+                    self.status_banner = None;
+                } else {
+                    self.capture_recorded_shortcut(key, modifiers);
+                }
+                return Task::none();
+            }
             if *key == Key::Named(Named::Escape) {
                 self.show_settings = false;
+            }
+            return Task::none();
+        }
+        if let Some(preview_id) = self.preview.as_ref().map(|pr| pr.item.id) {
+            match key.as_ref() {
+                Key::Named(Named::Escape) => {
+                    self.preview = None;
+                }
+                Key::Named(Named::Enter) => {
+                    self.preview = None;
+                    return self.copy_item_with_options(preview_id, modifiers.shift(), false);
+                }
+                _ => {}
             }
             return Task::none();
         }
 
         match key.as_ref() {
             Key::Named(Named::Escape) => {
-                if self.filter.query.is_empty() {
+                if self.transform_item_id.is_some() {
+                    self.transform_item_id = None;
+                    Task::none()
+                } else if self.filter.query.is_empty() {
                     self.hide_main_window()
                 } else {
                     self.filter.query.clear();
@@ -3309,7 +4060,14 @@ impl SecopyApp {
                 }
                 if let Some(item) = self.filtered_items().get(self.selected_index) {
                     let id = item.id;
-                    return self.copy_item_to_clipboard(id);
+                    return self.copy_item_with_options(id, modifiers.shift(), false);
+                }
+                Task::none()
+            }
+            Key::Named(Named::Space) if modifiers.control() => {
+                if let Some(item) = self.filtered_items().get(self.selected_index) {
+                    let id = item.id;
+                    return self.open_item_preview(id);
                 }
                 Task::none()
             }
@@ -3336,7 +4094,7 @@ impl SecopyApp {
                         let idx = (digit - 1) as usize;
                         if let Some(item) = self.filtered_items().get(idx) {
                             let id = item.id;
-                            return self.copy_item_to_clipboard(id);
+                            return self.copy_item_with_options(id, modifiers.shift(), false);
                         }
                     }
                 }
@@ -3412,7 +4170,7 @@ impl SecopyApp {
             Key::Named(Named::Enter) => {
                 if let Some(entry) = self.quick_search_results.get(self.quick_search_selected) {
                     let id = entry.item.id;
-                    return self.copy_item_from_quick_search(id);
+                    return self.copy_item_with_options(id, modifiers.shift(), true);
                 }
                 Task::none()
             }
@@ -3428,7 +4186,7 @@ impl SecopyApp {
                         let idx = (digit - 1) as usize;
                         if let Some(entry) = self.quick_search_results.get(idx) {
                             let id = entry.item.id;
-                            return self.copy_item_from_quick_search(id);
+                            return self.copy_item_with_options(id, modifiers.shift(), true);
                         }
                     }
                 }
@@ -3483,24 +4241,7 @@ impl SecopyApp {
     }
 
     fn copy_item_from_quick_search(&mut self, item_id: i64) -> Task<Message> {
-        let item = match self.storage.get_item(item_id) {
-            Ok(Some(item)) => item,
-            Ok(None) => return self.close_quick_search_window(),
-            Err(err) => {
-                self.status_banner = Some(format!("Read error: {err}"));
-                return self.close_quick_search_window();
-            }
-        };
-
-        if item.is_encrypted && item.formats.is_empty() {
-            return self.close_quick_search_window();
-        }
-
-        if let Err(err) = self.clipboard.set_content(&item.as_content()) {
-            self.status_banner = Some(format!("Copy failed: {err}"));
-        }
-
-        self.close_quick_search_window()
+        self.copy_item_with_options(item_id, false, true)
     }
 
     #[allow(clippy::cast_precision_loss)]
@@ -3642,37 +4383,216 @@ impl SecopyApp {
         self.image_thumbs.clear();
         self.image_thumbs.shrink_to_fit();
         self.revealed_items.clear();
+        self.preview = None;
+        self.transform_item_id = None;
         self.visible_limit = INITIAL_VISIBLE_ITEMS;
     }
 
-    fn copy_item_to_clipboard(&mut self, item_id: i64) -> Task<Message> {
+    fn copy_item_with_options(
+        &mut self,
+        item_id: i64,
+        plain_text_only: bool,
+        from_quick_search: bool,
+    ) -> Task<Message> {
         let item = match self.storage.get_item(item_id) {
             Ok(Some(item)) => item,
-            Ok(None) => return Task::none(),
+            Ok(None) => {
+                return if from_quick_search {
+                    self.close_quick_search_window()
+                } else {
+                    Task::none()
+                };
+            }
             Err(err) => {
                 self.status_banner = Some(format!("Read error: {err}"));
-                return Task::none();
+                return if from_quick_search {
+                    self.close_quick_search_window()
+                } else {
+                    Task::none()
+                };
             }
         };
 
         if item.is_encrypted && item.formats.is_empty() {
+            if from_quick_search {
+                return self.close_quick_search_window();
+            }
             self.show_vault_panel = true;
             self.status_banner =
                 Some("Unlock the vault before copying encrypted items.".to_string());
             return text_input::focus(self.vault_input_id.clone());
         }
 
-        if let Err(err) = self.clipboard.set_content(&item.as_content()) {
+        let mut payload = if plain_text_only {
+            if let Some(plain) = item.primary_text() {
+                ClipboardContent::from_text(plain)
+            } else {
+                item.as_content()
+            }
+        } else {
+            item.as_content()
+        };
+
+        if self.config.expand_snippets && item.is_pinned {
+            if let Some(txt) = payload.primary_text() {
+                let (expanded, changed) = expand_snippet_placeholders(&txt);
+                if changed {
+                    payload = ClipboardContent::from_text(expanded);
+                }
+            }
+        }
+
+        if let Err(err) = self.clipboard.set_content(&payload) {
             self.status_banner = Some(format!("Copy failed: {err}"));
-            return Task::none();
+            return if from_quick_search {
+                self.close_quick_search_window()
+            } else {
+                Task::none()
+            };
         }
 
         self.status_banner = None;
+        self.transform_item_id = None;
+
+        if from_quick_search {
+            let task = self.close_quick_search_window();
+            if self.config.auto_paste {
+                secopy_platform::trigger_paste();
+            }
+            return task;
+        }
+
+        if self.config.auto_paste {
+            let task = self.hide_main_window();
+            secopy_platform::trigger_paste();
+            return task;
+        }
+
         if self.config.hide_on_copy {
             self.hide_main_window()
         } else {
             Task::none()
         }
+    }
+
+    fn open_item_preview(&mut self, item_id: i64) -> Task<Message> {
+        match self.storage.get_item(item_id) {
+            Ok(Some(item)) => {
+                if item.is_encrypted && item.formats.is_empty() {
+                    self.show_vault_panel = true;
+                    self.status_banner =
+                        Some("Unlock the vault before previewing encrypted items.".to_string());
+                    return text_input::focus(self.vault_input_id.clone());
+                }
+                let image_handle = item
+                    .primary_image()
+                    .map(|(_, bytes)| iced_image::Handle::from_bytes(bytes.to_vec()));
+                self.transform_item_id = None;
+                self.preview = Some(PreviewState { item, image_handle });
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.status_banner = Some(format!("Preview error: {err}"));
+            }
+        }
+        Task::none()
+    }
+
+    fn apply_item_transform(&mut self, item_id: i64, transform: TextTransform) -> Task<Message> {
+        let item = match self.storage.get_item(item_id) {
+            Ok(Some(item)) => item,
+            Ok(None) => {
+                self.transform_item_id = None;
+                return Task::none();
+            }
+            Err(err) => {
+                self.status_banner = Some(format!("Read error: {err}"));
+                return Task::none();
+            }
+        };
+
+        let Some(raw_text) = item
+            .primary_text()
+            .or_else(|| item.as_content().primary_html())
+        else {
+            self.status_banner = Some("Selected item has no text to transform.".to_string());
+            return Task::none();
+        };
+
+        match apply_transform(&raw_text, transform) {
+            Ok(transformed) => {
+                if let Err(err) = self
+                    .clipboard
+                    .set_content(&ClipboardContent::from_text(transformed))
+                {
+                    self.status_banner = Some(format!("Copy failed: {err}"));
+                    return Task::none();
+                }
+                self.transform_item_id = None;
+                self.status_banner =
+                    Some(format!("Copied transformed text ({}).", transform.label()));
+                if self.config.auto_paste {
+                    let task = self.hide_main_window();
+                    secopy_platform::trigger_paste();
+                    return task;
+                }
+                if self.config.hide_on_copy {
+                    self.hide_main_window()
+                } else {
+                    Task::none()
+                }
+            }
+            Err(err) => {
+                self.status_banner = Some(err);
+                Task::none()
+            }
+        }
+    }
+
+    fn capture_recorded_shortcut(&mut self, key: &Key, modifiers: Modifiers) {
+        // Ignore bare modifier presses until a primary key is pressed.
+        if matches!(
+            key.as_ref(),
+            Key::Named(
+                Named::Control
+                    | Named::Shift
+                    | Named::Alt
+                    | Named::AltGraph
+                    | Named::Super
+                    | Named::Meta
+                    | Named::CapsLock
+                    | Named::NumLock
+            )
+        ) {
+            return;
+        }
+
+        let Some(key_name) = iced_key_to_hotkey_name(key) else {
+            self.status_banner = Some(
+                "Unsupported key. Press a modifier (Super/Ctrl/Alt/Shift) + A-Z, 0-9, F1-F12, or Space."
+                    .to_string(),
+            );
+            return;
+        };
+
+        if !(modifiers.control() || modifiers.alt() || modifiers.shift() || modifiers.logo()) {
+            self.status_banner = Some(
+                "Include at least one modifier (Super, Ctrl, Alt, or Shift) with your key."
+                    .to_string(),
+            );
+            return;
+        }
+
+        let spec = HotkeySpec {
+            ctrl: modifiers.control(),
+            alt: modifiers.alt(),
+            shift: modifiers.shift(),
+            super_key: modifiers.logo(),
+            key: key_name,
+        };
+        self.recording_shortcut = false;
+        self.shortcut_input = spec.to_display_string();
+        self.apply_shortcut_input();
     }
 
     fn open_main_window(&mut self) -> Task<Message> {
@@ -3839,5 +4759,91 @@ fn compact_popup_preview(input: &str, max_chars: usize) -> String {
         format!("{head}…")
     } else {
         head
+    }
+}
+
+fn highlighted_text<'a>(
+    content: String,
+    query: &str,
+    size: f32,
+    base_color: Color,
+    highlight_color: Color,
+) -> Element<'a, Message> {
+    if query.trim().is_empty() || content.is_empty() {
+        return text(content).size(size).color(base_color).into();
+    }
+
+    let mask = highlight_char_mask(&content, query);
+    if !mask.iter().any(|&m| m) {
+        return text(content).size(size).color(base_color).into();
+    }
+
+    let chars: Vec<char> = content.chars().collect();
+    let mut spans: Vec<iced::widget::text::Span<'a, Message>> = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() {
+        let is_hit = mask[i];
+        let start = i;
+        while i < chars.len() && mask[i] == is_hit {
+            i += 1;
+        }
+        let chunk: String = chars[start..i].iter().collect();
+        let color = if is_hit { highlight_color } else { base_color };
+        spans.push(span(chunk).color(color));
+    }
+
+    rich_text(spans).size(size).into()
+}
+
+fn iced_key_to_hotkey_name(key: &Key) -> Option<String> {
+    match key.as_ref() {
+        Key::Character(ch) => {
+            let trimmed = ch.trim();
+            if trimmed.len() == 1 {
+                let c = trimmed.chars().next()?;
+                if c.is_ascii_alphabetic() {
+                    return Some(c.to_ascii_uppercase().to_string());
+                }
+                if c.is_ascii_digit() {
+                    return Some(c.to_string());
+                }
+                return match c {
+                    '/' => Some("Slash".to_string()),
+                    '`' => Some("Grave".to_string()),
+                    '-' => Some("Minus".to_string()),
+                    '=' => Some("Equal".to_string()),
+                    _ => None,
+                };
+            }
+            None
+        }
+        Key::Named(named) => {
+            let s = match named {
+                Named::Space => "Space",
+                Named::Tab => "Tab",
+                Named::Enter => "Return",
+                Named::Backspace => "Backspace",
+                Named::Insert => "Insert",
+                Named::Home => "Home",
+                Named::End => "End",
+                Named::PageUp => "PageUp",
+                Named::PageDown => "PageDown",
+                Named::F1 => "F1",
+                Named::F2 => "F2",
+                Named::F3 => "F3",
+                Named::F4 => "F4",
+                Named::F5 => "F5",
+                Named::F6 => "F6",
+                Named::F7 => "F7",
+                Named::F8 => "F8",
+                Named::F9 => "F9",
+                Named::F10 => "F10",
+                Named::F11 => "F11",
+                Named::F12 => "F12",
+                _ => return None,
+            };
+            Some(s.to_string())
+        }
+        Key::Unidentified => None,
     }
 }

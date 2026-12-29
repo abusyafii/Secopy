@@ -9,11 +9,13 @@ repository.workspace = true
 description = "SQLite and content-addressed blob persistence layer with envelope encryption and TTL for Secopy"
 
 [dependencies]
+base64.workspace = true
 blake3.workspace = true
 chrono.workspace = true
 rusqlite.workspace = true
 secopy-core.workspace = true
 secopy-crypto.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tracing.workspace = true

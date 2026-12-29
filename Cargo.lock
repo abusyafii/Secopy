@@ -3976,7 +3976,9 @@ dependencies = [
  "blake3",
  "chrono",
  "directories",
+ "rand",
  "serde",
+ "serde_json",
  "tempfile",
  "thiserror 2.0.24",
  "toml",
@@ -4044,11 +4046,13 @@ dependencies = [
 name = "secopy-storage"
 version = "0.1.0"
 dependencies = [
+ "base64",
  "blake3",
  "chrono",
  "rusqlite",
  "secopy-core",
  "secopy-crypto",
+ "serde",
  "serde_json",
  "tempfile",
  "thiserror 2.0.24",
