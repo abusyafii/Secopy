@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use iced::widget::{button, container, text_input};
-use iced::{Border, Color, Shadow, Theme, Vector};
+use iced::{Border, Color, Theme};
 use secopy_core::ThemeMode;
 
 use crate::ui::icons::IconTone;
@@ -91,6 +91,20 @@ pub fn root_container(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style {
     }
 }
 
+pub fn popup_shell(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style {
+    let p = palette(mode);
+    move |_| container::Style {
+        background: Some(p.bg_base.into()),
+        text_color: Some(p.text_primary),
+        border: Border {
+            color: p.border,
+            width: 1.0,
+            radius: 0.0.into(),
+        },
+        ..Default::default()
+    }
+}
+
 pub fn surface_container(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style {
     let p = palette(mode);
     move |_| container::Style {
@@ -99,11 +113,6 @@ pub fn surface_container(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style
             color: p.border,
             width: 1.0,
             radius: 12.0.into(),
-        },
-        shadow: Shadow {
-            color: Color::from_rgba8(0, 0, 0, 0.16),
-            offset: Vector::new(0.0, 2.0),
-            blur_radius: 10.0,
         },
         ..Default::default()
     }
@@ -131,12 +140,8 @@ pub fn tooltip_container(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style
             width: 1.0,
             radius: 7.0.into(),
         },
-        shadow: Shadow {
-            color: Color::from_rgba8(0, 0, 0, 0.28),
-            offset: Vector::new(0.0, 3.0),
-            blur_radius: 8.0,
-        },
         text_color: Some(p.text_primary),
+        ..Default::default()
     }
 }
 
@@ -411,5 +416,56 @@ pub fn modern_input(mode: ThemeMode) -> impl Fn(&Theme, text_input::Status) -> t
             value: p.text_primary,
             selection: p.accent_soft,
         }
+    }
+}
+
+pub fn setting_toggle_chip(
+    mode: ThemeMode,
+    active: bool,
+) -> impl Fn(&Theme, button::Status) -> button::Style {
+    let p = palette(mode);
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered);
+        button::Style {
+            background: Some(
+                if active {
+                    if hovered {
+                        Color {
+                            a: 0.22,
+                            ..p.accent
+                        }
+                    } else {
+                        p.accent_soft
+                    }
+                } else if hovered {
+                    p.bg_elevated
+                } else {
+                    p.bg_base
+                }
+                .into(),
+            ),
+            text_color: if active { p.accent } else { p.text_secondary },
+            border: Border {
+                color: if active {
+                    Color {
+                        a: 0.45,
+                        ..p.accent
+                    }
+                } else {
+                    p.border
+                },
+                width: 1.0,
+                radius: 8.0.into(),
+            },
+            ..Default::default()
+        }
+    }
+}
+
+pub fn section_divider(mode: ThemeMode) -> impl Fn(&Theme) -> container::Style {
+    let p = palette(mode);
+    move |_| container::Style {
+        background: Some(p.border_subtle.into()),
+        ..Default::default()
     }
 }

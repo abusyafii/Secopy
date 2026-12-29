@@ -22,6 +22,8 @@ pub struct Cli {
 pub enum CliCommand {
     /// Toggle visibility of the Secopy window
     Toggle,
+    /// Toggle the Spotlight-style Quick-Search clipboard popup
+    Search,
     /// Show the Secopy window
     Show,
     /// Hide the Secopy window to system tray
@@ -141,6 +143,7 @@ impl CliCommand {
     pub fn into_ipc(self) -> anyhow::Result<IpcCommand> {
         Ok(match self {
             Self::Toggle => IpcCommand::Toggle,
+            Self::Search => IpcCommand::QuickSearch,
             Self::Show => IpcCommand::Show,
             Self::Hide => IpcCommand::Hide,
             Self::Pause => IpcCommand::Pause,

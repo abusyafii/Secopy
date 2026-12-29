@@ -44,7 +44,7 @@ Most clipboard managers either treat passwords and API tokens like plain text, s
 ### Organization & Productivity
 - **Multi-Tab Workspace:** Separate work, code snippets, links, and encrypted secrets into dedicated tabs.
 - **Pin, Tags & Notes:** Pin important entries to keep them at the top and immune to history eviction or `Clear Unpinned`; label items with `#tags` and inline notes.
-- **Instant Multi-Token Search & Filters:** Search across text, notes, tags, and MIME types, or filter by `Text`, `Images`, `HTML`, `Pinned`, and `#tag`.
+- **Instant Multi-Token & Full-Text Search:** Search across full text payloads, notes, tags, tab names, and MIME types — either inside the main dashboard or via the **Global Hotkey Quick-Search Popup** (`Super+Shift+V` by default, configurable in Settings). Filter by `Text`, `Images`, `HTML`, `Pinned`, and `#tag`.
 - **Image Support & OOM Guard:** Stores image thumbnails and full payloads in a content-addressed blob store with per-MIME size limits and automatic deduplication (BLAKE3).
 - **Bidirectional Folder Sync:** Keep any non-encrypted tab in sync with a local directory (encrypted tabs and sensitive items are strictly excluded to prevent plaintext leakage).
 
@@ -100,7 +100,7 @@ cp assets/gnome-extension/* ~/.local/share/gnome-shell/extensions/secopy-clipboa
 gnome-extensions enable secopy-clipboard@abusyafii.github.io
 ```
 
-> **Tip (GNOME Global Shortcut):** If your desktop session does not expose `org.freedesktop.portal.GlobalShortcuts`, bind your preferred hotkey (e.g. `Super+Shift+V` or `Ctrl+Alt+V`) in **GNOME Settings → Keyboard → Custom Shortcuts** to `~/.local/bin/secopy toggle`.
+> **Tip (Global Quick-Search Hotkey):** On GNOME (42–50, Wayland & X11), Secopy automatically registers its `Super+Shift+V` Quick-Search hotkey in **GNOME Settings → Keyboard → Custom Shortcuts** (`secopy search`). On other Wayland desktops it uses XDG Portal `GlobalShortcuts`, and on pure X11 it dynamically binds the configured shortcut. You can customize the hotkey anytime inside **Settings**.
 
 ---
 
@@ -120,20 +120,23 @@ secopy --start-hidden
 
 | Shortcut | Action |
 |---|---|
+| `Super+Shift+V` (Global) | Toggle Spotlight-style Quick-Search popup (customizable in Settings) |
 | `↑` / `↓` | Select previous / next item |
-| `Enter` | Copy selected item to clipboard (and hide window) |
+| `Enter` | Copy selected item to clipboard (and hide window / popup) |
 | `Ctrl+1` – `Ctrl+9` | Quick-copy visible item `#1`–`#9` |
+| `Ctrl+O` (Quick-Search) | Switch from Quick-Search popup to the full dashboard |
 | `Ctrl+F` | Focus search bar |
 | `F2` | Edit selected text item inline |
 | `Delete` | Delete selected item |
 | `Ctrl+↑` / `Ctrl+↓` | Reorder selected item |
-| `Esc` | Close active panel / clear search / hide window to tray |
+| `Esc` | Close popup / close active panel / clear search / hide window to tray |
 
 ### CLI Reference
 
 ```bash
 # Window & daemon control
-secopy toggle              # Show or hide the window
+secopy search              # Toggle Quick-Search popup (cold-starts daemon if offline)
+secopy toggle              # Show or hide the main dashboard window
 secopy show | hide         # Explicitly show or hide
 secopy pause | resume      # Pause or resume clipboard monitoring
 secopy lock                # Lock encrypted vault & wipe keys from RAM

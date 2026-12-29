@@ -2,9 +2,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::Cursor;
+use std::path::PathBuf;
 use std::time::{Duration as StdDuration, Instant};
 
 use chrono::{DateTime, Duration, Utc};
+use iced::event::{self, Event as IcedEvent};
 use iced::keyboard::{self, key::Named, Key, Modifiers};
 use iced::widget::{
     button, column, container, horizontal_space, image as iced_image, row, scrollable, text,
@@ -15,14 +17,17 @@ use iced::{Alignment, Element, Length, Size, Subscription, Task, Theme};
 use image::ImageFormat;
 use secopy_core::model::format_byte_size;
 use secopy_core::{
-    AppConfig, AppPaths, ClipboardContent, ClipboardGuard, ClipboardItem, ContentKind, ItemFilter,
-    Tab, ThemeMode, APP_NAME,
+    AppConfig, AppPaths, ClipboardContent, ClipboardGuard, ClipboardItem, ContentKind, HotkeySpec,
+    ItemFilter, Tab, ThemeMode, APP_NAME, DEFAULT_QUICK_SEARCH_SHORTCUT,
 };
 use secopy_crypto::{KeyringStore, SensitiveDetector};
 use secopy_ipc::{IpcCommand, IpcRequest, IpcResponse, IpcServerGuard};
-use secopy_platform::{ClipboardHandle, ShortcutEvent, TrayEvent, TrayHandle, TrayMenuEntry};
+use secopy_platform::{
+    ClipboardHandle, ShortcutEvent, ShortcutHandle, ShortcutStatus, TrayEvent, TrayHandle,
+    TrayMenuEntry,
+};
 use secopy_script::ScriptEngine;
-use secopy_storage::{sync_tab_with_folder, Storage};
+use secopy_storage::{sync_tab_with_folder, SearchResult, Storage};
 use tracing::{info, warn};
 
 use crate::bridge::{AppEvent, EventBridge};
@@ -32,6 +37,11 @@ use crate::ui::style;
 const MAX_DISPLAY_ITEMS: usize = 250;
 const INITIAL_VISIBLE_ITEMS: usize = 40;
 const VISIBLE_ITEMS_STEP: usize = 40;
+const QUICK_SEARCH_LIMIT: usize = 50;
+const QUICK_SEARCH_WIDTH: f32 = 420.0;
+const QUICK_SEARCH_HEIGHT: f32 = 380.0;
+const QUICK_SEARCH_OPACITY: f32 = 0.90;
+const QUICK_SEARCH_UNFOCUS_GRACE: StdDuration = StdDuration::from_millis(250);
 const TRAY_RECENT_COUNT: usize = 5;
 const APP_ICON_PNG: &[u8] = include_bytes!("../../../../assets/icons/secopy-64.png");
 
@@ -42,8 +52,10 @@ pub struct BootData {
     pub script_engine: ScriptEngine,
     pub clipboard: ClipboardHandle,
     pub tray: TrayHandle,
+    pub shortcut: ShortcutHandle,
     pub bridge: EventBridge,
     pub start_hidden: bool,
+    pub start_in_quick_search: bool,
     pub ipc_guard: IpcServerGuard,
     pub runtime: tokio::runtime::Runtime,
 }
@@ -53,12 +65,23 @@ pub enum Message {
     Background(AppEvent),
     WindowCloseRequested(window::Id),
     WindowOpened(window::Id),
+    WindowFocused(window::Id),
+    WindowUnfocused(window::Id),
+    QuickSearchOpened(window::Id),
+    QuickSearchQueryChanged(String),
+    QuickSearchClearQuery,
+    QuickSearchCopyItem(i64),
+    QuickSearchOpenDashboard,
+    ShortcutInputChanged(String),
+    SaveShortcutConfig,
+    ResetShortcutConfig,
     SearchChanged(String),
     ClearSearch,
     FilterKindChanged(Option<ContentKind>),
     ToggleFilterPinned,
     FilterTagChanged(Option<String>),
     SelectTab(i64),
+    SelectSyncTab(i64),
     ToggleNewTabInput,
     NewTabNameChanged(String),
     ToggleNewTabEncrypted,
@@ -89,11 +112,19 @@ pub enum Message {
     ToggleTheme,
     ToggleSettings,
     ToggleHideOnCopy,
+    ToggleStartHidden,
+    ToggleIgnoreWhitespace,
     ToggleAutoDetectSensitive,
     ToggleMaskSensitive,
     ToggleUseKeyring,
+    MaxItemsInputChanged(String),
+    SensitiveTtlInputChanged(String),
+    VaultAutoLockInputChanged(String),
+    SaveNumericSettings,
     ClearActiveTab,
     SyncDirInputChanged(String),
+    BrowseSyncFolder,
+    SyncFolderPicked(Option<PathBuf>),
     SaveSyncDirAndSync,
     SyncActiveTabNow,
     ClearSyncDir,
@@ -137,13 +168,22 @@ pub struct SecopyApp {
     script_engine: ScriptEngine,
     clipboard: ClipboardHandle,
     tray: TrayHandle,
+    shortcut: ShortcutHandle,
+    shortcut_status: ShortcutStatus,
+    shortcut_input: String,
     bridge: EventBridge,
     _ipc_guard: IpcServerGuard,
     _runtime: tokio::runtime::Runtime,
 
     main_window: Option<window::Id>,
+    quick_search_window: Option<window::Id>,
+    focused_window: Option<window::Id>,
+    quick_search_opened_at: Option<Instant>,
+    quick_search_had_focus: bool,
     app_logo: iced_image::Handle,
     search_input_id: text_input::Id,
+    quick_search_input_id: text_input::Id,
+    quick_search_scroll_id: scrollable::Id,
     new_tab_input_id: text_input::Id,
     vault_input_id: text_input::Id,
     meta_input_id: text_input::Id,
@@ -151,9 +191,15 @@ pub struct SecopyApp {
     tabs: Vec<Tab>,
     active_tab_id: i64,
     items: Vec<ClipboardItem>,
+    main_match_snippets: HashMap<i64, String>,
     available_tags: Vec<String>,
     image_thumbs: HashMap<i64, iced_image::Handle>,
     revealed_items: HashSet<i64>,
+
+    quick_search_query: String,
+    quick_search_results: Vec<SearchResult>,
+    quick_search_selected: usize,
+    quick_search_thumbs: HashMap<i64, iced_image::Handle>,
 
     filter: ItemFilter,
     selected_index: usize,
@@ -162,6 +208,10 @@ pub struct SecopyApp {
     meta_editor: MetaEditorState,
     show_settings: bool,
     sync_dir_input: String,
+    picking_sync_folder: bool,
+    max_items_input: String,
+    sensitive_ttl_input: String,
+    vault_auto_lock_input: String,
 
     show_vault_panel: bool,
     has_vault: bool,
@@ -190,9 +240,16 @@ impl SecopyApp {
 
         let guard = data.config.build_guard();
         let start_hidden = data.start_hidden || data.config.start_hidden;
+        let start_in_quick_search = data.start_in_quick_search;
         let save_to_keyring = data.config.use_os_keyring;
         let has_vault = data.storage.has_vault().unwrap_or(false);
         let vault_unlocked = data.storage.is_vault_unlocked();
+        let shortcut_status = data.shortcut.status();
+        let shortcut_input =
+            HotkeySpec::parse_or_default(&data.config.toggle_shortcut).to_display_string();
+        let max_items_input = data.config.max_items_per_tab.to_string();
+        let sensitive_ttl_input = data.config.sensitive_ttl_seconds.to_string();
+        let vault_auto_lock_input = data.config.vault_auto_lock_minutes.to_string();
 
         let mut app = Self {
             paths: data.paths,
@@ -204,21 +261,35 @@ impl SecopyApp {
             script_engine: data.script_engine,
             clipboard: data.clipboard,
             tray: data.tray,
+            shortcut: data.shortcut,
+            shortcut_status,
+            shortcut_input,
             bridge: data.bridge,
             _ipc_guard: data.ipc_guard,
             _runtime: data.runtime,
             main_window: None,
+            quick_search_window: None,
+            focused_window: None,
+            quick_search_opened_at: None,
+            quick_search_had_focus: false,
             app_logo: iced_image::Handle::from_bytes(APP_ICON_PNG),
             search_input_id: text_input::Id::unique(),
+            quick_search_input_id: text_input::Id::unique(),
+            quick_search_scroll_id: scrollable::Id::unique(),
             new_tab_input_id: text_input::Id::unique(),
             vault_input_id: text_input::Id::unique(),
             meta_input_id: text_input::Id::unique(),
             tabs,
             active_tab_id,
             items: Vec::new(),
+            main_match_snippets: HashMap::new(),
             available_tags: Vec::new(),
             image_thumbs: HashMap::new(),
             revealed_items: HashSet::new(),
+            quick_search_query: String::new(),
+            quick_search_results: Vec::new(),
+            quick_search_selected: 0,
+            quick_search_thumbs: HashMap::new(),
             filter: ItemFilter::default(),
             selected_index: 0,
             visible_limit: INITIAL_VISIBLE_ITEMS,
@@ -226,6 +297,10 @@ impl SecopyApp {
             meta_editor: MetaEditorState::Closed,
             show_settings: false,
             sync_dir_input,
+            picking_sync_folder: false,
+            max_items_input,
+            sensitive_ttl_input,
+            vault_auto_lock_input,
             show_vault_panel: false,
             has_vault,
             vault_unlocked,
@@ -241,7 +316,10 @@ impl SecopyApp {
 
         app.sync_tray();
 
-        let task = if start_hidden {
+        let task = if start_in_quick_search {
+            info!("Secopy started directly in Quick-Search mode");
+            app.open_quick_search_window()
+        } else if start_hidden {
             info!("Secopy started hidden in system tray");
             Task::none()
         } else {
@@ -251,7 +329,10 @@ impl SecopyApp {
         (app, task)
     }
 
-    pub fn title(&self, _window: window::Id) -> String {
+    pub fn title(&self, window_id: window::Id) -> String {
+        if self.quick_search_window == Some(window_id) {
+            return format!("{APP_NAME} Quick Search");
+        }
         if self.config.monitoring_enabled {
             APP_NAME.to_string()
         } else {
@@ -265,10 +346,17 @@ impl SecopyApp {
 
     pub fn subscription(&self) -> Subscription<Message> {
         let bg = self.bridge.subscription().map(Message::Background);
-        let close_req = window::close_requests().map(Message::WindowCloseRequested);
+        let win_events = event::listen_with(|ev, _status, id| match ev {
+            IcedEvent::Window(window::Event::CloseRequested) => {
+                Some(Message::WindowCloseRequested(id))
+            }
+            IcedEvent::Window(window::Event::Focused) => Some(Message::WindowFocused(id)),
+            IcedEvent::Window(window::Event::Unfocused) => Some(Message::WindowUnfocused(id)),
+            _ => None,
+        });
         let keys =
             keyboard::on_key_press(|key, modifiers| Some(Message::KeyPressed(key, modifiers)));
-        Subscription::batch([bg, close_req, keys])
+        Subscription::batch([bg, win_events, keys])
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -282,8 +370,14 @@ impl SecopyApp {
         match message {
             Message::Background(event) => self.handle_background_event(event),
             Message::WindowCloseRequested(id) => {
+                if self.quick_search_window == Some(id) {
+                    return self.close_quick_search_window();
+                }
                 if self.main_window == Some(id) {
                     self.main_window = None;
+                    if self.focused_window == Some(id) {
+                        self.focused_window = None;
+                    }
                     self.release_ui_cache();
                     return window::close(id);
                 }
@@ -291,45 +385,144 @@ impl SecopyApp {
             }
             Message::WindowOpened(id) => {
                 self.main_window = Some(id);
+                self.focused_window = Some(id);
                 text_input::focus(self.search_input_id.clone())
+            }
+            Message::WindowFocused(id) => {
+                self.focused_window = Some(id);
+                if self.quick_search_window == Some(id) {
+                    self.quick_search_had_focus = true;
+                    return text_input::focus(self.quick_search_input_id.clone());
+                }
+                Task::none()
+            }
+            Message::WindowUnfocused(id) => {
+                if self.focused_window == Some(id) {
+                    self.focused_window = None;
+                }
+                if self.quick_search_window == Some(id) {
+                    let past_grace = self
+                        .quick_search_opened_at
+                        .is_some_and(|t| t.elapsed() >= QUICK_SEARCH_UNFOCUS_GRACE);
+                    if self.quick_search_had_focus && past_grace {
+                        return self.close_quick_search_window();
+                    }
+                }
+                Task::none()
+            }
+            Message::QuickSearchOpened(id) => {
+                self.quick_search_window = Some(id);
+                self.focused_window = Some(id);
+                self.quick_search_opened_at = Some(Instant::now());
+                Task::batch([
+                    apply_quick_search_opacity(id),
+                    window::gain_focus(id),
+                    text_input::focus(self.quick_search_input_id.clone()),
+                ])
+            }
+            Message::QuickSearchQueryChanged(q) => {
+                self.quick_search_query = q;
+                self.quick_search_selected = 0;
+                self.refresh_quick_search_results();
+                self.snap_quick_search_scroll()
+            }
+            Message::QuickSearchClearQuery => {
+                self.quick_search_query.clear();
+                self.quick_search_selected = 0;
+                self.refresh_quick_search_results();
+                Task::batch([
+                    text_input::focus(self.quick_search_input_id.clone()),
+                    self.snap_quick_search_scroll(),
+                ])
+            }
+            Message::QuickSearchCopyItem(item_id) => self.copy_item_from_quick_search(item_id),
+            Message::QuickSearchOpenDashboard => {
+                if let Some(selected) = self.quick_search_results.get(self.quick_search_selected) {
+                    let tab_id = selected.item.tab_id;
+                    if self.tabs.iter().any(|t| t.id == tab_id) {
+                        self.active_tab_id = tab_id;
+                        self.sync_dir_input = self
+                            .tabs
+                            .iter()
+                            .find(|t| t.id == tab_id)
+                            .and_then(|t| t.sync_dir.clone())
+                            .unwrap_or_default();
+                    }
+                }
+                if !self.quick_search_query.trim().is_empty() {
+                    self.filter.query.clone_from(&self.quick_search_query);
+                }
+                let close_task = self.close_quick_search_window();
+                let open_task = self.open_main_window();
+                Task::batch([close_task, open_task])
+            }
+            Message::ShortcutInputChanged(val) => {
+                self.shortcut_input = val;
+                Task::none()
+            }
+            Message::SaveShortcutConfig => {
+                self.apply_shortcut_input();
+                Task::none()
+            }
+            Message::ResetShortcutConfig => {
+                self.shortcut_input = DEFAULT_QUICK_SEARCH_SHORTCUT.to_string();
+                self.apply_shortcut_input();
+                Task::none()
             }
             Message::SearchChanged(q) => {
                 self.filter.query = q;
                 self.selected_index = 0;
                 self.visible_limit = INITIAL_VISIBLE_ITEMS;
+                self.reload_active_tab();
                 Task::none()
             }
             Message::ClearSearch => {
                 self.filter.query.clear();
                 self.selected_index = 0;
                 self.visible_limit = INITIAL_VISIBLE_ITEMS;
+                self.reload_active_tab();
                 text_input::focus(self.search_input_id.clone())
             }
             Message::FilterKindChanged(kind) => {
                 self.filter.kind = kind;
                 self.selected_index = 0;
                 self.visible_limit = INITIAL_VISIBLE_ITEMS;
+                self.reload_active_tab();
                 Task::none()
             }
             Message::ToggleFilterPinned => {
                 self.filter.only_pinned = !self.filter.only_pinned;
                 self.selected_index = 0;
                 self.visible_limit = INITIAL_VISIBLE_ITEMS;
+                self.reload_active_tab();
                 Task::none()
             }
             Message::FilterTagChanged(tag) => {
                 self.filter.tag = tag;
                 self.selected_index = 0;
                 self.visible_limit = INITIAL_VISIBLE_ITEMS;
+                self.reload_active_tab();
                 Task::none()
             }
             Message::SelectTab(tab_id) => {
+                self.show_settings = false;
                 self.active_tab_id = tab_id;
                 self.selected_index = 0;
                 self.visible_limit = INITIAL_VISIBLE_ITEMS;
                 self.filter.tag = None;
                 self.editor = EditorState::Closed;
                 self.meta_editor = MetaEditorState::Closed;
+                self.sync_dir_input = self
+                    .tabs
+                    .iter()
+                    .find(|t| t.id == tab_id)
+                    .and_then(|t| t.sync_dir.clone())
+                    .unwrap_or_default();
+                self.reload_active_tab();
+                Task::none()
+            }
+            Message::SelectSyncTab(tab_id) => {
+                self.active_tab_id = tab_id;
                 self.sync_dir_input = self
                     .tabs
                     .iter()
@@ -641,11 +834,26 @@ impl SecopyApp {
                 self.show_settings = !self.show_settings;
                 if self.show_settings {
                     self.show_vault_panel = false;
+                    self.shortcut_status = self.shortcut.status();
+                    self.max_items_input = self.config.max_items_per_tab.to_string();
+                    self.sensitive_ttl_input = self.config.sensitive_ttl_seconds.to_string();
+                    self.vault_auto_lock_input = self.config.vault_auto_lock_minutes.to_string();
                 }
                 Task::none()
             }
             Message::ToggleHideOnCopy => {
                 self.config.hide_on_copy = !self.config.hide_on_copy;
+                self.save_config();
+                Task::none()
+            }
+            Message::ToggleStartHidden => {
+                self.config.start_hidden = !self.config.start_hidden;
+                self.save_config();
+                Task::none()
+            }
+            Message::ToggleIgnoreWhitespace => {
+                self.config.ignore_whitespace_only = !self.config.ignore_whitespace_only;
+                self.guard = self.config.build_guard();
                 self.save_config();
                 Task::none()
             }
@@ -663,6 +871,59 @@ impl SecopyApp {
                 self.config.use_os_keyring = !self.config.use_os_keyring;
                 self.save_to_keyring = self.config.use_os_keyring;
                 self.save_config();
+                Task::none()
+            }
+            Message::MaxItemsInputChanged(val) => {
+                self.max_items_input = val;
+                Task::none()
+            }
+            Message::SensitiveTtlInputChanged(val) => {
+                self.sensitive_ttl_input = val;
+                Task::none()
+            }
+            Message::VaultAutoLockInputChanged(val) => {
+                self.vault_auto_lock_input = val;
+                Task::none()
+            }
+            Message::SaveNumericSettings => {
+                let max_items: usize = match self.max_items_input.trim().parse() {
+                    Ok(v) if (10..=10_000).contains(&v) => v,
+                    _ => {
+                        self.status_banner =
+                            Some("Max items per tab must be between 10 and 10000.".to_string());
+                        return Task::none();
+                    }
+                };
+                let ttl_secs: u64 = match self.sensitive_ttl_input.trim().parse() {
+                    Ok(v) if v <= 86_400 => v,
+                    _ => {
+                        self.status_banner = Some(
+                            "Secret TTL must be between 0 (never) and 86400 seconds.".to_string(),
+                        );
+                        return Task::none();
+                    }
+                };
+                let lock_mins: u64 = match self.vault_auto_lock_input.trim().parse() {
+                    Ok(v) if v <= 1_440 => v,
+                    _ => {
+                        self.status_banner = Some(
+                            "Vault auto-lock must be between 0 (never) and 1440 minutes."
+                                .to_string(),
+                        );
+                        return Task::none();
+                    }
+                };
+
+                self.config.max_items_per_tab = max_items;
+                self.config.sensitive_ttl_seconds = ttl_secs;
+                self.config.vault_auto_lock_minutes = lock_mins;
+                self.max_items_input = max_items.to_string();
+                self.sensitive_ttl_input = ttl_secs.to_string();
+                self.vault_auto_lock_input = lock_mins.to_string();
+                let _ = self.storage.set_all_tabs_max_items(max_items);
+                self.tabs = self.storage.list_tabs().unwrap_or_default();
+                self.save_config();
+                self.status_banner = Some("Limits & timers updated.".to_string());
                 Task::none()
             }
             Message::ClearActiveTab => {
@@ -684,6 +945,42 @@ impl SecopyApp {
             }
             Message::SyncDirInputChanged(val) => {
                 self.sync_dir_input = val;
+                Task::none()
+            }
+            Message::BrowseSyncFolder => {
+                if self.picking_sync_folder {
+                    return Task::none();
+                }
+                self.picking_sync_folder = true;
+                let trimmed = self.sync_dir_input.trim();
+                let initial = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(trimmed))
+                };
+                Task::perform(
+                    secopy_platform::pick_directory(initial),
+                    Message::SyncFolderPicked,
+                )
+            }
+            Message::SyncFolderPicked(chosen) => {
+                self.picking_sync_folder = false;
+                if let Some(dir) = chosen {
+                    let path_str = dir.to_string_lossy().into_owned();
+                    self.sync_dir_input.clone_from(&path_str);
+                    match self
+                        .storage
+                        .set_tab_sync_dir(self.active_tab_id, Some(&path_str))
+                    {
+                        Ok(()) => {
+                            self.tabs = self.storage.list_tabs().unwrap_or_default();
+                            self.run_active_tab_sync();
+                        }
+                        Err(err) => {
+                            self.status_banner = Some(format!("Sync config error: {err}"));
+                        }
+                    }
+                }
                 Task::none()
             }
             Message::SaveSyncDirAndSync => {
@@ -784,21 +1081,27 @@ impl SecopyApp {
         }
     }
 
-    pub fn view(&self, _window: window::Id) -> Element<'_, Message> {
+    pub fn view(&self, window_id: window::Id) -> Element<'_, Message> {
         let mode = self.config.theme;
         let p = style::palette(mode);
-        let filtered = self.filtered_items();
+
+        if self.quick_search_window == Some(window_id) {
+            return self.view_quick_search(&p);
+        }
 
         let header = self.view_header(&p);
         let tab_bar = self.view_tab_bar(&p);
-        let filter_bar = self.view_filter_bar(&p, filtered.len());
 
         let mut body = Column::new()
             .spacing(10)
             .padding([14, 16])
             .push(header)
-            .push(tab_bar)
-            .push(filter_bar);
+            .push(tab_bar);
+
+        if !self.show_settings {
+            let filtered_count = self.filtered_items().len();
+            body = body.push(self.view_filter_bar(&p, filtered_count));
+        }
 
         if let Some(banner) = &self.status_banner {
             body = body.push(
@@ -836,29 +1139,31 @@ impl SecopyApp {
             );
         }
 
-        if self.show_vault_panel {
-            body = body.push(self.view_vault_panel(&p));
-        }
-
         if self.show_settings {
             body = body.push(self.view_settings_panel(&p));
-        }
-
-        if !matches!(self.meta_editor, MetaEditorState::Closed) {
-            body = body.push(self.view_meta_editor_panel(&p));
-        }
-
-        if !matches!(self.editor, EditorState::Closed) {
-            body = body.push(self.view_editor_panel(&p));
-        }
-
-        if self.is_active_tab_locked() {
-            body = body.push(self.view_locked_tab_placeholder(&p));
         } else {
-            body = body.push(self.view_item_list(&p, &filtered));
-        }
+            let filtered = self.filtered_items();
 
-        body = body.push(Self::view_footer(mode, &p));
+            if self.show_vault_panel {
+                body = body.push(self.view_vault_panel(&p));
+            }
+
+            if !matches!(self.meta_editor, MetaEditorState::Closed) {
+                body = body.push(self.view_meta_editor_panel(&p));
+            }
+
+            if !matches!(self.editor, EditorState::Closed) {
+                body = body.push(self.view_editor_panel(&p));
+            }
+
+            if self.is_active_tab_locked() {
+                body = body.push(self.view_locked_tab_placeholder(&p));
+            } else {
+                body = body.push(self.view_item_list(&p, &filtered));
+            }
+
+            body = body.push(Self::view_footer(mode, &p));
+        }
 
         container(body)
             .width(Length::Fill)
@@ -996,7 +1301,7 @@ impl SecopyApp {
         let mut tabs_row = Row::new().spacing(4).align_y(Alignment::Center);
 
         for tab in &self.tabs {
-            let active = tab.id == self.active_tab_id;
+            let active = !self.show_settings && tab.id == self.active_tab_id;
             let fg = if active { p.accent } else { p.text_muted };
 
             let mut tab_content = Row::new().spacing(5).align_y(Alignment::Center);
@@ -1094,15 +1399,42 @@ impl SecopyApp {
             ));
         }
 
+        if self.show_settings {
+            let settings_tab_content = row![
+                glyph(Icon::Settings, 12.0, p.accent),
+                text("Settings").size(12.5),
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center);
+
+            tabs_row = tabs_row
+                .push(
+                    button(settings_tab_content)
+                        .padding([5, 11])
+                        .style(style::tab_pill(mode, true))
+                        .on_press(Message::ToggleSettings),
+                )
+                .push(icon_btn(
+                    mode,
+                    Icon::X,
+                    "Close Settings tab (Esc)",
+                    IconTone::Ghost,
+                    12.0,
+                    Message::ToggleSettings,
+                ));
+        }
+
         tabs_row = tabs_row.push(horizontal_space());
-        tabs_row = tabs_row.push(icon_btn(
-            mode,
-            Icon::Trash,
-            "Clear unpinned items in tab",
-            IconTone::Danger,
-            14.0,
-            Message::ClearActiveTab,
-        ));
+        if !self.show_settings {
+            tabs_row = tabs_row.push(icon_btn(
+                mode,
+                Icon::Flame,
+                "Clear unpinned items in tab",
+                IconTone::Danger,
+                17.0,
+                Message::ClearActiveTab,
+            ));
+        }
 
         container(tabs_row).width(Length::Fill).into()
     }
@@ -1417,177 +1749,357 @@ impl SecopyApp {
         let mode = self.config.theme;
         let scripts = self.script_engine.loaded_script_names();
         let scripts_label = if scripts.is_empty() {
-            format!(
-                "Rhai hooks: none  ·  {}",
-                self.paths.scripts_dir().display()
-            )
+            format!("None · {}", self.paths.scripts_dir().display())
         } else {
-            format!("Rhai hooks ({}): {}", scripts.len(), scripts.join(", "))
+            format!("{} loaded: {}", scripts.len(), scripts.join(", "))
         };
 
-        let active_is_encrypted = self
-            .tabs
-            .iter()
-            .find(|t| t.id == self.active_tab_id)
-            .is_some_and(|t| t.is_encrypted);
+        let active_tab = self.tabs.iter().find(|t| t.id == self.active_tab_id);
+        let active_tab_name = active_tab.map_or("Active Tab", |t| t.name.as_str());
+        let active_is_encrypted = active_tab.is_some_and(|t| t.is_encrypted);
 
-        let mut panel = column![
+        let toggle_chip =
+            |icon: Icon, label: &'static str, active: bool, msg: Message| -> Element<'_, Message> {
+                let fg = if active { p.accent } else { p.text_muted };
+                button(
+                    row![
+                        glyph(icon, 13.0, fg),
+                        text(label).size(11.5),
+                        text(if active { "ON" } else { "OFF" })
+                            .size(10)
+                            .color(if active { p.accent } else { p.text_muted }),
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([5, 10])
+                .style(style::setting_toggle_chip(mode, active))
+                .on_press(msg)
+                .into()
+            };
+
+        let divider = || -> Element<'_, Message> {
+            container(horizontal_space())
+                .width(Length::Fill)
+                .height(Length::Fixed(1.0))
+                .style(style::section_divider(mode))
+                .into()
+        };
+
+        let header = row![
+            glyph(Icon::Settings, 15.0, p.accent),
+            text("Settings").size(13.5).color(p.text_primary),
+            container(text(self.clipboard.backend_name()).size(10.5))
+                .padding([2, 8])
+                .style(style::pill_badge(p.info)),
+            horizontal_space(),
+            icon_btn(
+                mode,
+                Icon::X,
+                "Close Settings (Esc)",
+                IconTone::Ghost,
+                14.0,
+                Message::ToggleSettings
+            ),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        // 1. General & History Limits
+        let general_section = column![
+            text("General & History").size(11.5).color(p.text_secondary),
             row![
-                glyph(Icon::Settings, 15.0, p.accent),
-                text("Settings & Automation").size(13).color(p.text_primary),
-                horizontal_space(),
-                icon_btn(
-                    mode,
+                toggle_chip(
                     Icon::EyeOff,
-                    if self.config.hide_on_copy {
-                        "Hide window on copy: ON"
-                    } else {
-                        "Hide window on copy: OFF"
-                    },
-                    if self.config.hide_on_copy {
-                        IconTone::Active
-                    } else {
-                        IconTone::Ghost
-                    },
-                    14.0,
+                    "Hide on copy",
+                    self.config.hide_on_copy,
                     Message::ToggleHideOnCopy,
                 ),
-                icon_btn(
-                    mode,
-                    Icon::Shield,
-                    if self.config.auto_detect_sensitive {
-                        "Auto-detect secrets: ON"
-                    } else {
-                        "Auto-detect secrets: OFF"
-                    },
-                    if self.config.auto_detect_sensitive {
-                        IconTone::Active
-                    } else {
-                        IconTone::Ghost
-                    },
-                    14.0,
-                    Message::ToggleAutoDetectSensitive,
+                toggle_chip(
+                    Icon::Play,
+                    "Start in tray",
+                    self.config.start_hidden,
+                    Message::ToggleStartHidden,
                 ),
-                icon_btn(
-                    mode,
-                    Icon::Eye,
-                    if self.config.mask_sensitive_items {
-                        "Mask sensitive previews: ON"
-                    } else {
-                        "Mask sensitive previews: OFF"
-                    },
-                    if self.config.mask_sensitive_items {
-                        IconTone::Active
-                    } else {
-                        IconTone::Ghost
-                    },
-                    14.0,
-                    Message::ToggleMaskSensitive,
-                ),
-                icon_btn(
-                    mode,
-                    Icon::Key,
-                    if self.config.use_os_keyring {
-                        "OS Keyring auto-unlock: ON"
-                    } else {
-                        "OS Keyring auto-unlock: OFF"
-                    },
-                    if self.config.use_os_keyring {
-                        IconTone::Active
-                    } else {
-                        IconTone::Ghost
-                    },
-                    14.0,
-                    Message::ToggleUseKeyring,
-                ),
-                icon_btn(
-                    mode,
-                    Icon::X,
-                    "Close",
-                    IconTone::Ghost,
-                    14.0,
-                    Message::ToggleSettings
+                toggle_chip(
+                    Icon::FileText,
+                    "Ignore blank",
+                    self.config.ignore_whitespace_only,
+                    Message::ToggleIgnoreWhitespace,
                 ),
             ]
             .spacing(6)
             .align_y(Alignment::Center),
-            text(format!(
-                "Backend: {}  ·  Secret TTL: {}s  ·  Auto-lock: {}m",
-                self.clipboard.backend_name(),
-                self.config.sensitive_ttl_seconds,
-                self.config.vault_auto_lock_minutes,
-            ))
-            .size(11.5)
-            .color(p.text_muted),
-        ]
-        .spacing(8);
-
-        if active_is_encrypted {
-            panel = panel.push(
-                text("Folder Sync is disabled on encrypted tabs to prevent plaintext leakage.")
-                    .size(11.5)
-                    .color(p.warning),
-            );
-        } else {
-            panel = panel.push(
-                row![
-                    glyph(Icon::FolderSync, 14.0, p.text_muted),
-                    text_input("Folder sync path for active tab…", &self.sync_dir_input)
-                        .on_input(Message::SyncDirInputChanged)
-                        .on_submit(Message::SaveSyncDirAndSync)
-                        .padding([5, 9])
+            row![
+                column![
+                    text("Max items / tab").size(10.5).color(p.text_muted),
+                    text_input("500", &self.max_items_input)
+                        .on_input(Message::MaxItemsInputChanged)
+                        .on_submit(Message::SaveNumericSettings)
+                        .padding([5, 8])
                         .size(12)
                         .style(style::modern_input(mode))
                         .width(Length::Fill),
-                    icon_btn(
-                        mode,
-                        Icon::Check,
-                        "Save path & sync now",
-                        IconTone::Accent,
-                        13.0,
-                        Message::SaveSyncDirAndSync,
-                    ),
-                    icon_btn(
-                        mode,
-                        Icon::Refresh,
-                        "Sync active tab now",
-                        IconTone::Ghost,
-                        13.0,
-                        Message::SyncActiveTabNow,
-                    ),
-                    icon_btn(
-                        mode,
-                        Icon::Trash,
-                        "Disable folder sync",
-                        IconTone::Danger,
-                        13.0,
-                        Message::ClearSyncDir,
-                    ),
                 ]
-                .spacing(6)
-                .align_y(Alignment::Center),
-            );
-        }
+                .spacing(3)
+                .width(Length::Fill),
+                column![
+                    text("Secret TTL (sec)").size(10.5).color(p.text_muted),
+                    text_input("120", &self.sensitive_ttl_input)
+                        .on_input(Message::SensitiveTtlInputChanged)
+                        .on_submit(Message::SaveNumericSettings)
+                        .padding([5, 8])
+                        .size(12)
+                        .style(style::modern_input(mode))
+                        .width(Length::Fill),
+                ]
+                .spacing(3)
+                .width(Length::Fill),
+                column![
+                    text("Vault lock (min)").size(10.5).color(p.text_muted),
+                    text_input("15", &self.vault_auto_lock_input)
+                        .on_input(Message::VaultAutoLockInputChanged)
+                        .on_submit(Message::SaveNumericSettings)
+                        .padding([5, 8])
+                        .size(12)
+                        .style(style::modern_input(mode))
+                        .width(Length::Fill),
+                ]
+                .spacing(3)
+                .width(Length::Fill),
+                icon_btn(
+                    mode,
+                    Icon::Check,
+                    "Save limits & timers",
+                    IconTone::Accent,
+                    13.0,
+                    Message::SaveNumericSettings,
+                ),
+            ]
+            .spacing(8)
+            .align_y(Alignment::End),
+        ]
+        .spacing(7);
 
-        panel = panel.push(
+        // 2. Global Quick-Search Hotkey
+        let hotkey_section = column![
             row![
-                text(scripts_label).size(11).color(p.text_muted),
+                text("Quick-Search Hotkey")
+                    .size(11.5)
+                    .color(p.text_secondary),
                 horizontal_space(),
+                container(
+                    text(if self.shortcut_status.active {
+                        format!("Active · {}", self.shortcut_status.backend)
+                    } else {
+                        format!("Manual · {}", self.shortcut_status.backend)
+                    })
+                    .size(10.5)
+                )
+                .padding([2, 8])
+                .style(style::pill_badge(if self.shortcut_status.active {
+                    p.accent
+                } else {
+                    p.warning
+                })),
+            ]
+            .align_y(Alignment::Center),
+            row![
+                glyph(Icon::Keyboard, 14.0, p.text_muted),
+                text_input("Super+Shift+V", &self.shortcut_input)
+                    .on_input(Message::ShortcutInputChanged)
+                    .on_submit(Message::SaveShortcutConfig)
+                    .padding([5, 9])
+                    .size(12)
+                    .style(style::modern_input(mode))
+                    .width(Length::Fill),
+                icon_btn(
+                    mode,
+                    Icon::Check,
+                    "Save & apply Quick-Search hotkey",
+                    IconTone::Accent,
+                    13.0,
+                    Message::SaveShortcutConfig,
+                ),
                 icon_btn(
                     mode,
                     Icon::Refresh,
-                    "Reload Rhai automation scripts",
+                    "Reset hotkey to default (Super+Shift+V)",
                     IconTone::Ghost,
                     13.0,
-                    Message::ReloadScripts,
+                    Message::ResetShortcutConfig,
                 ),
             ]
+            .spacing(6)
             .align_y(Alignment::Center),
-        );
+        ]
+        .spacing(6);
+
+        // 3. Security & Privacy
+        let security_section = column![
+            text("Security & Privacy")
+                .size(11.5)
+                .color(p.text_secondary),
+            row![
+                toggle_chip(
+                    Icon::Shield,
+                    "Auto-detect secrets",
+                    self.config.auto_detect_sensitive,
+                    Message::ToggleAutoDetectSensitive,
+                ),
+                toggle_chip(
+                    Icon::Eye,
+                    "Mask secrets",
+                    self.config.mask_sensitive_items,
+                    Message::ToggleMaskSensitive,
+                ),
+                toggle_chip(
+                    Icon::Key,
+                    "OS Keyring",
+                    self.config.use_os_keyring,
+                    Message::ToggleUseKeyring,
+                ),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
+        ]
+        .spacing(6);
+
+        // 4. Folder Sync (Active Tab)
+        let sync_body: Element<'_, Message> = if active_is_encrypted {
+            text("Folder Sync is disabled on encrypted tabs to prevent plaintext leakage.")
+                .size(11.5)
+                .color(p.warning)
+                .into()
+        } else {
+            row![
+                glyph(Icon::FolderSync, 14.0, p.text_muted),
+                text_input("Select or enter sync folder path…", &self.sync_dir_input)
+                    .on_input(Message::SyncDirInputChanged)
+                    .on_submit(Message::SaveSyncDirAndSync)
+                    .padding([5, 9])
+                    .size(12)
+                    .style(style::modern_input(mode))
+                    .width(Length::Fill),
+                icon_btn(
+                    mode,
+                    Icon::FolderOpen,
+                    if self.picking_sync_folder {
+                        "Opening folder picker…"
+                    } else {
+                        "Browse folder…"
+                    },
+                    if self.picking_sync_folder {
+                        IconTone::Active
+                    } else {
+                        IconTone::Ghost
+                    },
+                    14.0,
+                    Message::BrowseSyncFolder,
+                ),
+                icon_btn(
+                    mode,
+                    Icon::Check,
+                    "Save path & sync now",
+                    IconTone::Accent,
+                    13.0,
+                    Message::SaveSyncDirAndSync,
+                ),
+                icon_btn(
+                    mode,
+                    Icon::Refresh,
+                    "Sync active tab now",
+                    IconTone::Ghost,
+                    13.0,
+                    Message::SyncActiveTabNow,
+                ),
+                icon_btn(
+                    mode,
+                    Icon::Trash,
+                    "Disable folder sync",
+                    IconTone::Danger,
+                    13.0,
+                    Message::ClearSyncDir,
+                ),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center)
+            .into()
+        };
+
+        let mut sync_tabs_row = Row::new().spacing(4).align_y(Alignment::Center);
+        for tab in &self.tabs {
+            let is_selected = tab.id == self.active_tab_id;
+            sync_tabs_row = sync_tabs_row.push(
+                button(text(&tab.name).size(11))
+                    .padding([3, 9])
+                    .style(style::tab_pill(mode, is_selected))
+                    .on_press(Message::SelectSyncTab(tab.id)),
+            );
+        }
+
+        let sync_section = column![
+            row![
+                text(format!("Folder Sync · {active_tab_name}"))
+                    .size(11.5)
+                    .color(p.text_secondary),
+                horizontal_space(),
+                sync_tabs_row,
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+            sync_body,
+        ]
+        .spacing(6);
+
+        // 5. Automation (Rhai Scripts)
+        let scripts_section = row![
+            column![
+                text("Rhai Automation").size(11.5).color(p.text_secondary),
+                text(scripts_label).size(11).color(p.text_muted),
+            ]
+            .spacing(2)
+            .width(Length::Fill),
+            icon_btn(
+                mode,
+                Icon::Refresh,
+                "Reload Rhai automation scripts",
+                IconTone::Ghost,
+                13.0,
+                Message::ReloadScripts,
+            ),
+        ]
+        .spacing(8)
+        .align_y(Alignment::Center);
+
+        let sections = column![
+            general_section,
+            divider(),
+            hotkey_section,
+            divider(),
+            security_section,
+            divider(),
+            sync_section,
+            divider(),
+            scripts_section,
+        ]
+        .spacing(12)
+        .padding([2, 4]);
+
+        let panel = column![
+            header,
+            divider(),
+            scrollable(sections)
+                .height(Length::Fill)
+                .width(Length::Fill),
+        ]
+        .spacing(10)
+        .height(Length::Fill);
 
         container(panel)
-            .padding([12, 14])
+            .padding([14, 16])
             .width(Length::Fill)
+            .height(Length::Fill)
             .style(style::surface_container(mode))
             .into()
     }
@@ -1830,6 +2342,8 @@ impl SecopyApp {
                         .height(Length::Fixed(108.0))
                         .content_fit(iced::ContentFit::Contain),
                 );
+            } else if let Some(snippet) = self.main_match_snippets.get(&item.id) {
+                card_content = card_content.push(text(snippet).size(13.5).color(p.text_primary));
             } else {
                 card_content =
                     card_content.push(text(&item.preview_text).size(13.5).color(p.text_primary));
@@ -1943,6 +2457,96 @@ impl SecopyApp {
             .into()
     }
 
+    fn view_quick_search(&self, p: &style::Palette) -> Element<'_, Message> {
+        let mode = self.config.theme;
+
+        let mut search_row = row![
+            glyph(Icon::Search, 14.0, p.text_muted),
+            text_input("Search clipboard…", &self.quick_search_query)
+                .id(self.quick_search_input_id.clone())
+                .on_input(Message::QuickSearchQueryChanged)
+                .padding([5, 4])
+                .size(13)
+                .style(style::borderless_input(mode))
+                .width(Length::Fill),
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center);
+
+        if !self.quick_search_query.is_empty() {
+            search_row = search_row.push(
+                button(glyph(Icon::X, 12.0, p.text_muted))
+                    .padding(4)
+                    .style(style::icon_button(mode, IconTone::Ghost))
+                    .on_press(Message::QuickSearchClearQuery),
+            );
+        }
+
+        let search_box = container(search_row)
+            .padding([2, 8])
+            .width(Length::Fill)
+            .style(style::search_box_container(mode));
+
+        let list_section: Element<'_, Message> = if self.quick_search_results.is_empty() {
+            let msg = if self.quick_search_query.trim().is_empty() {
+                "Clipboard is empty."
+            } else {
+                "No matches."
+            };
+            container(text(msg).size(12).color(p.text_muted))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .center_x(Length::Fill)
+                .center_y(Length::Fill)
+                .into()
+        } else {
+            let mut list = Column::new().spacing(4).width(Length::Fill);
+
+            for (idx, entry) in self.quick_search_results.iter().enumerate() {
+                let item = &entry.item;
+                let selected = idx == self.quick_search_selected;
+                let is_masked = item.is_sensitive && self.config.mask_sensitive_items;
+
+                let content: Element<'_, Message> = if is_masked {
+                    text("••••••••••••••").size(12.5).color(p.warning).into()
+                } else if let Some(handle) = self.quick_search_thumbs.get(&item.id) {
+                    iced_image(handle.clone())
+                        .height(Length::Fixed(48.0))
+                        .content_fit(iced::ContentFit::Contain)
+                        .into()
+                } else {
+                    let raw = entry.match_snippet.as_deref().unwrap_or(&item.preview_text);
+                    text(compact_popup_preview(raw, 110))
+                        .size(12.5)
+                        .color(p.text_primary)
+                        .into()
+                };
+
+                let card = button(content)
+                    .padding([6, 10])
+                    .width(Length::Fill)
+                    .style(style::card_button(mode, selected))
+                    .on_press(Message::QuickSearchCopyItem(item.id));
+
+                list = list.push(card);
+            }
+
+            scrollable(list)
+                .id(self.quick_search_scroll_id.clone())
+                .height(Length::Fill)
+                .width(Length::Fill)
+                .into()
+        };
+
+        let body = column![search_box, list_section].spacing(6).padding(8);
+
+        container(body)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(style::popup_shell(mode))
+            .into()
+    }
+
     fn handle_background_event(&mut self, event: AppEvent) -> Task<Message> {
         match event {
             AppEvent::ClipboardChanged(content) => {
@@ -2002,6 +2606,9 @@ impl SecopyApp {
                         if item.tab_id == self.active_tab_id && self.main_window.is_some() {
                             self.reload_active_tab();
                         }
+                        if self.quick_search_window.is_some() {
+                            self.refresh_quick_search_results();
+                        }
                         self.sync_tray();
                     }
                     Err(err) => {
@@ -2011,10 +2618,12 @@ impl SecopyApp {
                 Task::none()
             }
             AppEvent::Tray(tray_event) => match tray_event {
+                TrayEvent::ToggleQuickSearch => self.toggle_quick_search_window(),
                 TrayEvent::ToggleWindow => self.toggle_main_window(),
                 TrayEvent::OpenPreferences => {
                     self.show_settings = true;
                     self.show_vault_panel = false;
+                    self.shortcut_status = self.shortcut.status();
                     self.open_main_window()
                 }
                 TrayEvent::ToggleVault => {
@@ -2031,6 +2640,9 @@ impl SecopyApp {
                 TrayEvent::SelectRecentItem(id) => self.copy_item_to_clipboard(id),
                 TrayEvent::Quit => iced::exit(),
             },
+            AppEvent::Shortcut(ShortcutEvent::ToggleQuickSearch) => {
+                self.toggle_quick_search_window()
+            }
             AppEvent::Shortcut(ShortcutEvent::ToggleWindow) => self.toggle_main_window(),
             AppEvent::Ipc(shared_req) => {
                 if let Some(req) = shared_req.take() {
@@ -2049,6 +2661,9 @@ impl SecopyApp {
                     );
                     if self.main_window.is_some() {
                         self.reload_active_tab();
+                    }
+                    if self.quick_search_window.is_some() {
+                        self.refresh_quick_search_results();
                     }
                     self.sync_tray();
                 }
@@ -2075,6 +2690,10 @@ impl SecopyApp {
             IpcCommand::Toggle => {
                 let _ = req.reply.send(IpcResponse::ok("toggled"));
                 self.toggle_main_window()
+            }
+            IpcCommand::QuickSearch => {
+                let _ = req.reply.send(IpcResponse::ok("quick_search"));
+                self.toggle_quick_search_window()
             }
             IpcCommand::Show => {
                 let _ = req.reply.send(IpcResponse::ok("shown"));
@@ -2558,6 +3177,9 @@ impl SecopyApp {
                 self.show_vault_panel = false;
                 self.status_banner = Some(msg.to_string());
                 self.reload_active_tab();
+                if self.quick_search_window.is_some() {
+                    self.refresh_quick_search_results();
+                }
                 self.sync_tray();
             }
             Err(err) => {
@@ -2571,10 +3193,15 @@ impl SecopyApp {
         self.vault_unlocked = false;
         self.revealed_items.clear();
         self.image_thumbs.clear();
+        self.quick_search_results.clear();
+        self.quick_search_thumbs.clear();
         self.editor = EditorState::Closed;
         self.meta_editor = MetaEditorState::Closed;
         self.status_banner = Some(banner.to_string());
         self.reload_active_tab();
+        if self.quick_search_window.is_some() {
+            self.refresh_quick_search_results();
+        }
         self.sync_tray();
     }
 
@@ -2606,6 +3233,12 @@ impl SecopyApp {
     }
 
     fn handle_key_press(&mut self, key: &Key, modifiers: Modifiers) -> Task<Message> {
+        let quick_search_active = self.quick_search_window.is_some()
+            && (self.focused_window == self.quick_search_window || self.main_window.is_none());
+        if quick_search_active {
+            return self.handle_quick_search_key_press(key, modifiers);
+        }
+
         if !matches!(self.editor, EditorState::Closed) {
             if *key == Key::Named(Named::Escape) {
                 self.editor = EditorState::Closed;
@@ -2626,18 +3259,22 @@ impl SecopyApp {
             }
             return Task::none();
         }
+        if self.show_settings {
+            if *key == Key::Named(Named::Escape) {
+                self.show_settings = false;
+            }
+            return Task::none();
+        }
 
         match key.as_ref() {
             Key::Named(Named::Escape) => {
-                if self.show_settings {
-                    self.show_settings = false;
-                    Task::none()
-                } else if !self.filter.query.is_empty() {
+                if self.filter.query.is_empty() {
+                    self.hide_main_window()
+                } else {
                     self.filter.query.clear();
                     self.selected_index = 0;
+                    self.reload_active_tab();
                     Task::none()
-                } else {
-                    self.hide_main_window()
                 }
             }
             Key::Named(Named::ArrowDown) => {
@@ -2710,17 +3347,38 @@ impl SecopyApp {
     }
 
     fn filtered_items(&self) -> Vec<&ClipboardItem> {
-        self.items
-            .iter()
-            .filter(|item| self.filter.matches(item))
-            .collect()
+        if self.filter.query.trim().is_empty() {
+            self.items
+                .iter()
+                .filter(|item| self.filter.matches(item))
+                .collect()
+        } else {
+            self.items.iter().collect()
+        }
     }
 
     fn reload_active_tab(&mut self) {
-        self.items = self
-            .storage
-            .list_item_summaries(self.active_tab_id, MAX_DISPLAY_ITEMS)
-            .unwrap_or_default();
+        self.main_match_snippets.clear();
+        if self.filter.query.trim().is_empty() {
+            self.items = self
+                .storage
+                .list_item_summaries(self.active_tab_id, MAX_DISPLAY_ITEMS)
+                .unwrap_or_default();
+        } else {
+            let results = self
+                .storage
+                .search_items(Some(self.active_tab_id), &self.filter, MAX_DISPLAY_ITEMS)
+                .unwrap_or_default();
+            self.items = results
+                .into_iter()
+                .map(|entry| {
+                    if let Some(snippet) = entry.match_snippet {
+                        self.main_match_snippets.insert(entry.item.id, snippet);
+                    }
+                    entry.item
+                })
+                .collect();
+        }
         self.available_tags = self
             .storage
             .list_tags_in_tab(self.active_tab_id)
@@ -2734,6 +3392,225 @@ impl SecopyApp {
 
         let max_idx = self.filtered_items().len().saturating_sub(1);
         self.selected_index = self.selected_index.min(max_idx);
+    }
+
+    fn handle_quick_search_key_press(&mut self, key: &Key, modifiers: Modifiers) -> Task<Message> {
+        match key.as_ref() {
+            Key::Named(Named::Escape) => self.close_quick_search_window(),
+            Key::Named(Named::ArrowDown) => {
+                if !self.quick_search_results.is_empty() {
+                    self.quick_search_selected =
+                        (self.quick_search_selected + 1).min(self.quick_search_results.len() - 1);
+                    return self.snap_quick_search_scroll();
+                }
+                Task::none()
+            }
+            Key::Named(Named::ArrowUp) => {
+                self.quick_search_selected = self.quick_search_selected.saturating_sub(1);
+                self.snap_quick_search_scroll()
+            }
+            Key::Named(Named::Enter) => {
+                if let Some(entry) = self.quick_search_results.get(self.quick_search_selected) {
+                    let id = entry.item.id;
+                    return self.copy_item_from_quick_search(id);
+                }
+                Task::none()
+            }
+            Key::Character("o" | "O") if modifiers.control() => {
+                self.update(Message::QuickSearchOpenDashboard)
+            }
+            Key::Character("f" | "F") if modifiers.control() => {
+                text_input::focus(self.quick_search_input_id.clone())
+            }
+            Key::Character(ch) if modifiers.control() && ch.len() == 1 => {
+                if let Some(digit) = ch.chars().next().and_then(|c| c.to_digit(10)) {
+                    if (1..=9).contains(&digit) {
+                        let idx = (digit - 1) as usize;
+                        if let Some(entry) = self.quick_search_results.get(idx) {
+                            let id = entry.item.id;
+                            return self.copy_item_from_quick_search(id);
+                        }
+                    }
+                }
+                Task::none()
+            }
+            _ => Task::none(),
+        }
+    }
+
+    fn refresh_quick_search_results(&mut self) {
+        let filter = ItemFilter::new(self.quick_search_query.clone());
+        self.quick_search_results = self
+            .storage
+            .search_items(None, &filter, QUICK_SEARCH_LIMIT)
+            .unwrap_or_default();
+
+        let active_ids: HashSet<i64> = self
+            .quick_search_results
+            .iter()
+            .map(|r| r.item.id)
+            .collect();
+        self.quick_search_thumbs
+            .retain(|id, _| active_ids.contains(id));
+        self.ensure_quick_search_thumbnails();
+
+        let max_idx = self.quick_search_results.len().saturating_sub(1);
+        self.quick_search_selected = self.quick_search_selected.min(max_idx);
+    }
+
+    fn ensure_quick_search_thumbnails(&mut self) {
+        let missing_ids: Vec<i64> = self
+            .quick_search_results
+            .iter()
+            .take(16)
+            .filter(|entry| {
+                entry.item.kind == ContentKind::Image
+                    && !(entry.item.is_sensitive && self.config.mask_sensitive_items)
+                    && !self.quick_search_thumbs.contains_key(&entry.item.id)
+            })
+            .map(|entry| entry.item.id)
+            .collect();
+
+        for id in missing_ids {
+            if let Ok(Some(full)) = self.storage.get_item(id) {
+                if let Some((_, bytes)) = full.primary_image() {
+                    if let Some(thumb) = build_thumbnail_handle(bytes) {
+                        self.quick_search_thumbs.insert(id, thumb);
+                    }
+                }
+            }
+        }
+    }
+
+    fn copy_item_from_quick_search(&mut self, item_id: i64) -> Task<Message> {
+        let item = match self.storage.get_item(item_id) {
+            Ok(Some(item)) => item,
+            Ok(None) => return self.close_quick_search_window(),
+            Err(err) => {
+                self.status_banner = Some(format!("Read error: {err}"));
+                return self.close_quick_search_window();
+            }
+        };
+
+        if item.is_encrypted && item.formats.is_empty() {
+            return self.close_quick_search_window();
+        }
+
+        if let Err(err) = self.clipboard.set_content(&item.as_content()) {
+            self.status_banner = Some(format!("Copy failed: {err}"));
+        }
+
+        self.close_quick_search_window()
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn snap_quick_search_scroll(&self) -> Task<Message> {
+        let len = self.quick_search_results.len();
+        if len <= 1 {
+            return scrollable::snap_to(
+                self.quick_search_scroll_id.clone(),
+                scrollable::RelativeOffset::START,
+            );
+        }
+        let ratio = (self.quick_search_selected as f32 / (len - 1) as f32).clamp(0.0, 1.0);
+        scrollable::snap_to(
+            self.quick_search_scroll_id.clone(),
+            scrollable::RelativeOffset { x: 0.0, y: ratio },
+        )
+    }
+
+    fn open_quick_search_window(&mut self) -> Task<Message> {
+        if let Some(id) = self.quick_search_window {
+            self.refresh_quick_search_results();
+            return Task::batch([
+                window::gain_focus(id),
+                text_input::focus(self.quick_search_input_id.clone()),
+            ]);
+        }
+
+        self.quick_search_query.clear();
+        self.quick_search_selected = 0;
+        self.quick_search_had_focus = false;
+        self.quick_search_opened_at = Some(Instant::now());
+        self.refresh_quick_search_results();
+
+        #[cfg(target_os = "linux")]
+        let platform_specific = window::settings::PlatformSpecific {
+            application_id: secopy_core::APP_ID.to_string(),
+            ..Default::default()
+        };
+        #[cfg(not(target_os = "linux"))]
+        let platform_specific = window::settings::PlatformSpecific::default();
+
+        let settings = window::Settings {
+            size: Size::new(QUICK_SEARCH_WIDTH, QUICK_SEARCH_HEIGHT),
+            position: window::Position::Centered,
+            resizable: false,
+            decorations: false,
+            level: window::Level::AlwaysOnTop,
+            icon: load_window_icon(),
+            exit_on_close_request: false,
+            platform_specific,
+            ..Default::default()
+        };
+
+        let (id, open_task) = window::open(settings);
+        self.quick_search_window = Some(id);
+        open_task.map(Message::QuickSearchOpened)
+    }
+
+    fn close_quick_search_window(&mut self) -> Task<Message> {
+        self.quick_search_results.clear();
+        self.quick_search_results.shrink_to_fit();
+        self.quick_search_thumbs.clear();
+        self.quick_search_thumbs.shrink_to_fit();
+        self.quick_search_query.clear();
+        self.quick_search_had_focus = false;
+        self.quick_search_opened_at = None;
+        if let Some(id) = self.quick_search_window.take() {
+            if self.focused_window == Some(id) {
+                self.focused_window = None;
+            }
+            window::close(id)
+        } else {
+            Task::none()
+        }
+    }
+
+    fn toggle_quick_search_window(&mut self) -> Task<Message> {
+        if self.quick_search_window.is_some() {
+            self.close_quick_search_window()
+        } else {
+            self.open_quick_search_window()
+        }
+    }
+
+    fn apply_shortcut_input(&mut self) {
+        let spec = match HotkeySpec::parse(&self.shortcut_input) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                self.status_banner = Some(format!("Invalid hotkey: {err}"));
+                return;
+            }
+        };
+
+        let canonical = spec.to_display_string();
+        self.shortcut_input.clone_from(&canonical);
+        self.config.toggle_shortcut.clone_from(&canonical);
+        self.save_config();
+
+        match self.shortcut.update_shortcut(&spec) {
+            Ok(next_status) => {
+                self.shortcut_status = next_status;
+                self.status_banner = Some(format!("Quick-Search hotkey updated to {canonical}."));
+            }
+            Err(err) => {
+                self.shortcut_status = self.shortcut.status();
+                self.status_banner = Some(format!(
+                    "Saved {canonical} in config, but OS registration failed: {err}"
+                ));
+            }
+        }
     }
 
     fn ensure_visible_thumbnails(&mut self) {
@@ -2761,6 +3638,7 @@ impl SecopyApp {
     fn release_ui_cache(&mut self) {
         self.items.clear();
         self.items.shrink_to_fit();
+        self.main_match_snippets.clear();
         self.image_thumbs.clear();
         self.image_thumbs.shrink_to_fit();
         self.revealed_items.clear();
@@ -2836,6 +3714,9 @@ impl SecopyApp {
 
     fn hide_main_window(&mut self) -> Task<Message> {
         if let Some(id) = self.main_window.take() {
+            if self.focused_window == Some(id) {
+                self.focused_window = None;
+            }
             self.release_ui_cache();
             window::close(id)
         } else {
@@ -2888,6 +3769,32 @@ impl SecopyApp {
     }
 }
 
+fn apply_quick_search_opacity(id: window::Id) -> Task<Message> {
+    window::run_with_handle(id, |handle| {
+        #[cfg(target_os = "linux")]
+        {
+            use window::raw_window_handle::RawWindowHandle;
+            match handle.as_raw() {
+                RawWindowHandle::Xlib(xlib) => {
+                    secopy_platform::set_x11_window_opacity(
+                        xlib.window as u32,
+                        QUICK_SEARCH_OPACITY,
+                    );
+                }
+                RawWindowHandle::Xcb(xcb) => {
+                    secopy_platform::set_x11_window_opacity(xcb.window.get(), QUICK_SEARCH_OPACITY);
+                }
+                _ => {}
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = handle;
+        }
+    })
+    .discard()
+}
+
 fn load_window_icon() -> Option<window::Icon> {
     let rgba = image::load_from_memory(APP_ICON_PNG).ok()?.to_rgba8();
     let (width, height) = rgba.dimensions();
@@ -2921,5 +3828,16 @@ fn format_expiry_countdown(expires_at: DateTime<Utc>, now: DateTime<Utc>) -> Str
         format!("{secs}s")
     } else {
         format!("{}m{}s", secs / 60, secs % 60)
+    }
+}
+
+fn compact_popup_preview(input: &str, max_chars: usize) -> String {
+    let collapsed: String = input.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = collapsed.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{head}…")
+    } else {
+        head
     }
 }

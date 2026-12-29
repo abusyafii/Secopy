@@ -14,7 +14,8 @@ use tracing::{debug, info, warn};
 
 use crate::error::{PlatformError, Result};
 use crate::traits::{
-    ClipboardEngine, ClipboardEvent, ClipboardHandle, NoopTray, PlatformServices, TrayHandle,
+    ClipboardEngine, ClipboardEvent, ClipboardHandle, NoopShortcut, NoopTray, PlatformServices,
+    ShortcutHandle, TrayHandle,
 };
 
 const POLL_INTERVAL: Duration = Duration::from_millis(400);
@@ -113,11 +114,17 @@ pub async fn init_desktop_platform(_toggle_shortcut: &str) -> PlatformServices {
         "desktop clipboard backend initialized"
     );
 
+    let shortcut = ShortcutHandle::new(Arc::new(NoopShortcut::new(
+        _toggle_shortcut,
+        "Global hotkey registration on this OS uses system shortcut settings.",
+    )));
+
     PlatformServices {
         clipboard: ClipboardHandle::new(engine, last_written_hash),
         clipboard_rx,
         tray: TrayHandle::new(Arc::new(NoopTray)),
         tray_rx,
+        shortcut,
         shortcut_rx,
     }
 }

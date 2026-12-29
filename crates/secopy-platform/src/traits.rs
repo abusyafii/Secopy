@@ -2,7 +2,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use secopy_core::ClipboardContent;
+use secopy_core::{ClipboardContent, HotkeySpec};
 use tokio::sync::mpsc;
 
 use crate::error::Result;
@@ -24,6 +24,7 @@ pub struct TrayMenuEntry {
 /// User actions originating from the system tray icon/menu.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayEvent {
+    ToggleQuickSearch,
     ToggleWindow,
     OpenPreferences,
     ToggleVault,
@@ -35,7 +36,111 @@ pub enum TrayEvent {
 /// Events originating from system-wide global shortcuts.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ShortcutEvent {
+    ToggleQuickSearch,
     ToggleWindow,
+}
+
+/// Live registration status for the system-wide Quick-Search hotkey.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortcutStatus {
+    pub backend: String,
+    pub active: bool,
+    pub binding: String,
+    pub detail: String,
+}
+
+impl ShortcutStatus {
+    #[must_use]
+    pub fn inactive(
+        backend: impl Into<String>,
+        binding: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            backend: backend.into(),
+            active: false,
+            binding: binding.into(),
+            detail: detail.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn active(
+        backend: impl Into<String>,
+        binding: impl Into<String>,
+        detail: impl Into<String>,
+    ) -> Self {
+        Self {
+            backend: backend.into(),
+            active: true,
+            binding: binding.into(),
+            detail: detail.into(),
+        }
+    }
+}
+
+/// Controller allowing the UI to inspect and live-update the global Quick-Search hotkey.
+pub trait ShortcutController: Send + Sync {
+    fn status(&self) -> ShortcutStatus;
+    fn update_shortcut(&self, spec: &HotkeySpec) -> std::result::Result<ShortcutStatus, String>;
+}
+
+#[derive(Clone)]
+pub struct ShortcutHandle {
+    inner: Arc<dyn ShortcutController>,
+}
+
+impl ShortcutHandle {
+    #[must_use]
+    pub fn new(inner: Arc<dyn ShortcutController>) -> Self {
+        Self { inner }
+    }
+
+    #[must_use]
+    pub fn status(&self) -> ShortcutStatus {
+        self.inner.status()
+    }
+
+    pub fn update_shortcut(
+        &self,
+        spec: &HotkeySpec,
+    ) -> std::result::Result<ShortcutStatus, String> {
+        self.inner.update_shortcut(spec)
+    }
+}
+
+pub struct NoopShortcut {
+    status: Mutex<ShortcutStatus>,
+}
+
+impl NoopShortcut {
+    #[must_use]
+    pub fn new(binding: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self {
+            status: Mutex::new(ShortcutStatus::inactive("manual", binding, detail)),
+        }
+    }
+}
+
+impl ShortcutController for NoopShortcut {
+    fn status(&self) -> ShortcutStatus {
+        self.status.lock().map_or_else(
+            |_| ShortcutStatus::inactive("manual", "", "Shortcut status unavailable"),
+            |g| g.clone(),
+        )
+    }
+
+    fn update_shortcut(&self, spec: &HotkeySpec) -> std::result::Result<ShortcutStatus, String> {
+        let next = ShortcutStatus::inactive(
+            "manual",
+            spec.to_display_string(),
+            "Saved in config — bind `secopy search` in your desktop keyboard settings.",
+        );
+        if let Ok(mut guard) = self.status.lock() {
+            *guard = next.clone();
+        }
+        Ok(next)
+    }
 }
 
 /// Core abstraction implemented by OS-specific clipboard engines.
@@ -151,5 +256,6 @@ pub struct PlatformServices {
     pub clipboard_rx: mpsc::UnboundedReceiver<ClipboardEvent>,
     pub tray: TrayHandle,
     pub tray_rx: mpsc::UnboundedReceiver<TrayEvent>,
+    pub shortcut: ShortcutHandle,
     pub shortcut_rx: mpsc::UnboundedReceiver<ShortcutEvent>,
 }

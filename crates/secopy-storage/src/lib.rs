@@ -5,13 +5,15 @@ pub mod error;
 pub mod sync;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension};
 use secopy_core::{
-    ClipboardContent, ClipboardItem, ContentKind, Tab, DEFAULT_TAB_NAME, MIME_TEXT_PLAIN,
+    ClipboardContent, ClipboardItem, ContentKind, ItemFilter, Tab, DEFAULT_TAB_NAME,
+    MIME_TEXT_PLAIN,
 };
 use secopy_crypto::{EncryptedBlob, VaultEnvelope, VaultSession};
 use tracing::warn;
@@ -87,6 +89,16 @@ CREATE INDEX IF NOT EXISTS idx_items_expires ON items(expires_at);
 CREATE INDEX IF NOT EXISTS idx_formats_blob_hash ON item_formats(blob_hash);
 CREATE INDEX IF NOT EXISTS idx_item_tags_tag ON item_tags(tag);
 ";
+
+/// Search match returned by [`Storage::search_items`], pairing a lightweight item summary
+/// with its owning tab name and an optional context snippet when a query matched outside
+/// the stored 240-character `preview_text`.
+#[derive(Debug, Clone)]
+pub struct SearchResult {
+    pub item: ClipboardItem,
+    pub tab_name: String,
+    pub match_snippet: Option<String>,
+}
 
 /// Thread-safe handle to Secopy's `SQLite` database, blob store, and in-memory unlocked vault session.
 #[derive(Clone)]
@@ -345,6 +357,12 @@ impl Storage {
         Ok(())
     }
 
+    pub fn set_all_tabs_max_items(&self, max_items: usize) -> Result<()> {
+        let conn = self.lock()?;
+        conn.execute("UPDATE tabs SET max_items = ?1", params![max_items as i64])?;
+        Ok(())
+    }
+
     pub fn set_tab_sync_dir(&self, tab_id: i64, sync_dir: Option<&str>) -> Result<()> {
         let conn = self.lock()?;
         let is_encrypted: Option<bool> = conn
@@ -562,6 +580,222 @@ impl Storage {
     /// Use this for UI lists, tray menus, and CLI summaries; load full formats on demand via `get_item()`.
     pub fn list_item_summaries(&self, tab_id: i64, limit: usize) -> Result<Vec<ClipboardItem>> {
         self.list_items_inner(tab_id, limit, false)
+    }
+
+    /// Searches clipboard history across a single tab (`Some(tab_id)`) or all unlocked tabs (`None`),
+    /// matching multi-token queries across preview text, notes, tags, tab names, content kinds, and
+    /// full text/HTML payloads (including payloads longer than `PREVIEW_MAX_CHARS`).
+    ///
+    /// Encrypted tabs are strictly excluded at the SQL layer whenever the vault is locked.
+    pub fn search_items(
+        &self,
+        tab_id: Option<i64>,
+        filter: &ItemFilter,
+        limit: usize,
+    ) -> Result<Vec<SearchResult>> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+
+        let now_str = Utc::now().to_rfc3339();
+        let vault_session = self.current_vault_session()?;
+        let tokens: Vec<String> = filter
+            .query
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
+        let has_post_filters = !tokens.is_empty() || filter.tag.is_some();
+
+        let conn = self.lock()?;
+        let mut sql = String::from(
+            "SELECT i.id, i.tab_id, i.position, i.content_hash, i.kind, i.preview_text,
+                    i.byte_size, i.is_pinned, i.note, i.is_sensitive, i.expires_at,
+                    i.is_encrypted, i.created_at, i.updated_at, t.name
+             FROM items i
+             JOIN tabs t ON t.id = i.tab_id
+             WHERE (i.expires_at IS NULL OR i.expires_at > ?1)",
+        );
+        let mut bind_vals: Vec<rusqlite::types::Value> = vec![now_str.into()];
+
+        if let Some(tid) = tab_id {
+            bind_vals.push(tid.into());
+            let _ = write!(sql, " AND i.tab_id = ?{}", bind_vals.len());
+        }
+        if vault_session.is_none() {
+            sql.push_str(" AND i.is_encrypted = 0 AND t.is_encrypted = 0");
+        }
+        if filter.only_pinned {
+            sql.push_str(" AND i.is_pinned = 1");
+        }
+        if let Some(kind) = filter.kind {
+            bind_vals.push(kind.as_str().to_string().into());
+            let _ = write!(sql, " AND i.kind = ?{}", bind_vals.len());
+        }
+
+        if tab_id.is_some() {
+            sql.push_str(" ORDER BY i.is_pinned DESC, i.position ASC, i.id DESC");
+        } else {
+            sql.push_str(" ORDER BY i.is_pinned DESC, i.updated_at DESC, i.id DESC");
+        }
+
+        if !has_post_filters {
+            bind_vals.push((limit as i64).into());
+            let _ = write!(sql, " LIMIT ?{}", bind_vals.len());
+        }
+
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(bind_vals), |row| {
+                Ok((
+                    RawItemRow {
+                        id: row.get(0)?,
+                        tab_id: row.get(1)?,
+                        position: row.get(2)?,
+                        content_hash: row.get(3)?,
+                        kind_str: row.get(4)?,
+                        preview_text: row.get(5)?,
+                        byte_size: row.get(6)?,
+                        is_pinned: row.get::<_, i64>(7)? != 0,
+                        note: row.get(8)?,
+                        is_sensitive: row.get::<_, i64>(9)? != 0,
+                        expires_at: row.get(10)?,
+                        is_encrypted: row.get::<_, i64>(11)? != 0,
+                        created_at: row.get(12)?,
+                        updated_at: row.get(13)?,
+                    },
+                    row.get::<_, String>(14)?,
+                ))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut tags_by_item = match tab_id {
+            Some(tid) => load_tags_for_tab(&conn, tid)?,
+            None => load_all_tags(&conn)?,
+        };
+
+        let mut results = Vec::with_capacity(limit.min(rows.len()));
+        for (row, tab_name) in rows {
+            if results.len() >= limit {
+                break;
+            }
+
+            let item_tags = tags_by_item.remove(&row.id).unwrap_or_default();
+            if let Some(required_tag) = &filter.tag {
+                if !item_tags
+                    .iter()
+                    .any(|t| t.eq_ignore_ascii_case(required_tag))
+                {
+                    continue;
+                }
+            }
+
+            let kind = ContentKind::from_db_str(&row.kind_str);
+            let mut match_snippet: Option<String> = None;
+
+            let item = if row.is_encrypted {
+                let Some(session) = vault_session.as_ref() else {
+                    continue;
+                };
+                let formats = self.load_formats(&conn, row.id, true, Some(session))?;
+                let content = ClipboardContent::new(formats);
+                let preview_text = content.preview_text(PREVIEW_MAX_CHARS);
+
+                if !tokens.is_empty() {
+                    let meta_hit = matches_metadata_tokens(
+                        &tokens,
+                        &preview_text,
+                        row.note.as_deref(),
+                        &item_tags,
+                        &tab_name,
+                        kind,
+                    );
+                    if !meta_hit {
+                        let full_text = content.primary_text().or_else(|| content.primary_html());
+                        let Some(full) = full_text else {
+                            continue;
+                        };
+                        let full_lc = full.to_lowercase();
+                        let full_hit = tokens.iter().all(|tok| {
+                            token_matches_metadata(
+                                tok,
+                                &preview_text,
+                                row.note.as_deref(),
+                                &item_tags,
+                                &tab_name,
+                                kind,
+                            ) || full_lc.contains(tok)
+                        });
+                        if !full_hit {
+                            continue;
+                        }
+                        match_snippet = extract_match_snippet(&full, &tokens, 160);
+                    }
+                }
+
+                ClipboardItem {
+                    id: row.id,
+                    tab_id: row.tab_id,
+                    position: row.position,
+                    content_hash: row.content_hash,
+                    kind,
+                    preview_text,
+                    byte_size: row.byte_size as usize,
+                    formats: BTreeMap::new(),
+                    is_pinned: row.is_pinned,
+                    tags: item_tags,
+                    note: row.note,
+                    is_sensitive: row.is_sensitive,
+                    expires_at: row.expires_at.as_deref().map(parse_timestamp),
+                    is_encrypted: true,
+                    created_at: parse_timestamp(&row.created_at),
+                    updated_at: parse_timestamp(&row.updated_at),
+                }
+            } else {
+                if !tokens.is_empty() {
+                    let meta_hit = matches_metadata_tokens(
+                        &tokens,
+                        &row.preview_text,
+                        row.note.as_deref(),
+                        &item_tags,
+                        &tab_name,
+                        kind,
+                    );
+                    if !meta_hit {
+                        if !matches!(kind, ContentKind::Text | ContentKind::Html) {
+                            continue;
+                        }
+                        let Some(full) = self.load_plain_text_payload(&conn, row.id)? else {
+                            continue;
+                        };
+                        let full_lc = full.to_lowercase();
+                        let full_hit = tokens.iter().all(|tok| {
+                            token_matches_metadata(
+                                tok,
+                                &row.preview_text,
+                                row.note.as_deref(),
+                                &item_tags,
+                                &tab_name,
+                                kind,
+                            ) || full_lc.contains(tok)
+                        });
+                        if !full_hit {
+                            continue;
+                        }
+                        match_snippet = extract_match_snippet(&full, &tokens, 160);
+                    }
+                }
+
+                self.hydrate_summary(&conn, row, item_tags, vault_session.as_ref())?
+            };
+
+            results.push(SearchResult {
+                item,
+                tab_name,
+                match_snippet,
+            });
+        }
+
+        Ok(results)
     }
 
     /// Returns `true` if any tab currently has a folder sync directory configured.
@@ -1252,6 +1486,45 @@ impl Storage {
         }
         Ok(formats)
     }
+
+    fn load_plain_text_payload(&self, conn: &Connection, item_id: i64) -> Result<Option<String>> {
+        let mut stmt = conn.prepare(
+            "SELECT mime_type, inline_data, blob_hash
+             FROM item_formats
+             WHERE item_id = ?1 AND mime_type LIKE 'text/%'
+             ORDER BY CASE
+                 WHEN mime_type = 'text/plain;charset=utf-8' THEN 0
+                 WHEN mime_type = 'text/plain' THEN 1
+                 WHEN mime_type LIKE 'text/plain%' THEN 2
+                 ELSE 3
+             END
+             LIMIT 1",
+        )?;
+
+        let row = stmt
+            .query_row(params![item_id], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<Vec<u8>>>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                ))
+            })
+            .optional()?;
+
+        let Some((_mime, inline_data, blob_hash)) = row else {
+            return Ok(None);
+        };
+
+        let bytes = if let Some(b) = inline_data {
+            Some(b)
+        } else if let Some(hash) = blob_hash {
+            self.blobs.get(&hash).ok()
+        } else {
+            None
+        };
+
+        Ok(bytes.map(|b| String::from_utf8_lossy(&b).into_owned()))
+    }
 }
 
 struct RawItemRow {
@@ -1295,6 +1568,101 @@ fn load_tags_for_tab(conn: &Connection, tab_id: i64) -> Result<HashMap<i64, Vec<
         map.entry(item_id).or_default().push(tag);
     }
     Ok(map)
+}
+
+fn load_all_tags(conn: &Connection) -> Result<HashMap<i64, Vec<String>>> {
+    let mut stmt = conn.prepare("SELECT item_id, tag FROM item_tags ORDER BY tag ASC")?;
+    let mut map: HashMap<i64, Vec<String>> = HashMap::new();
+    for row in stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+        let (item_id, tag) = row?;
+        map.entry(item_id).or_default().push(tag);
+    }
+    Ok(map)
+}
+
+fn token_matches_metadata(
+    tok: &str,
+    preview_text: &str,
+    note: Option<&str>,
+    tags: &[String],
+    tab_name: &str,
+    kind: ContentKind,
+) -> bool {
+    preview_text.to_lowercase().contains(tok)
+        || note.is_some_and(|n| n.to_lowercase().contains(tok))
+        || tags.iter().any(|t| t.to_lowercase().contains(tok))
+        || tab_name.to_lowercase().contains(tok)
+        || kind.badge_label().to_lowercase().contains(tok)
+}
+
+fn matches_metadata_tokens(
+    tokens: &[String],
+    preview_text: &str,
+    note: Option<&str>,
+    tags: &[String],
+    tab_name: &str,
+    kind: ContentKind,
+) -> bool {
+    let preview_lc = preview_text.to_lowercase();
+    let note_lc = note.map(str::to_lowercase);
+    let tab_lc = tab_name.to_lowercase();
+    let badge_lc = kind.badge_label().to_lowercase();
+
+    tokens.iter().all(|tok| {
+        preview_lc.contains(tok)
+            || note_lc.as_deref().is_some_and(|n| n.contains(tok))
+            || tags.iter().any(|t| t.to_lowercase().contains(tok))
+            || tab_lc.contains(tok)
+            || badge_lc.contains(tok)
+    })
+}
+
+/// Extracts a compact single-line snippet centered around the first matching query token,
+/// safely handling multi-byte UTF-8 boundaries.
+fn extract_match_snippet(full_text: &str, tokens: &[String], max_chars: usize) -> Option<String> {
+    let normalized: String = full_text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.is_empty() {
+        return None;
+    }
+
+    let chars: Vec<char> = normalized.chars().collect();
+    let lower_chars: Vec<char> = chars
+        .iter()
+        .map(|c| c.to_lowercase().next().unwrap_or(*c))
+        .collect();
+
+    let mut earliest_char_idx: Option<usize> = None;
+    for tok in tokens {
+        let needle: Vec<char> = tok.chars().collect();
+        if needle.is_empty() || needle.len() > lower_chars.len() {
+            continue;
+        }
+        if let Some(pos) = lower_chars
+            .windows(needle.len())
+            .position(|window| window == needle.as_slice())
+        {
+            earliest_char_idx = Some(match earliest_char_idx {
+                Some(prev) => prev.min(pos),
+                None => pos,
+            });
+        }
+    }
+
+    let match_pos = earliest_char_idx?;
+    let leading = max_chars / 3;
+    let start = match_pos.saturating_sub(leading);
+    let end = (start + max_chars).min(chars.len());
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    for &ch in &chars[start..end] {
+        out.push(ch);
+    }
+    if end < chars.len() {
+        out.push('…');
+    }
+    Some(out)
 }
 
 fn format_aad(item_id: i64, mime: &str) -> String {
@@ -1734,5 +2102,81 @@ mod tests {
         let after_edit = sync_tab_with_folder(&store, tab.id, &guard).unwrap();
         assert_eq!(after_edit.imported, 1);
         assert_eq!(store.list_items(tab.id, 20).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn search_items_supports_cross_tab_full_text_and_vault_isolation() {
+        let dir = tempdir().unwrap();
+        let store = Storage::open_in_memory(&dir.path().join("blobs"), 50).unwrap();
+        let default_tab = store.default_tab().unwrap();
+        let work_tab = store.create_tab("Work", 50).unwrap();
+
+        store.initialize_vault("super-secret-pass").unwrap();
+        let secret_tab = store.create_tab_with_options("Vault", 50, true).unwrap();
+
+        // Insert a long text (> 300 chars) whose matching token is well beyond PREVIEW_MAX_CHARS.
+        let long_text = format!("{} needle-in-haystack {}", "alpha ".repeat(65), "omega");
+        store
+            .insert_or_bump(default_tab.id, &ClipboardContent::from_text(long_text))
+            .unwrap();
+
+        let work_item = store
+            .insert_or_bump(
+                work_tab.id,
+                &ClipboardContent::from_text("deploy checklist for prod"),
+            )
+            .unwrap();
+        store.set_pinned(work_item.id, true).unwrap();
+        store.add_tag(work_item.id, "ops").unwrap();
+
+        store
+            .insert_or_bump(
+                secret_tab.id,
+                &ClipboardContent::from_text("vault-only-api-key-999"),
+            )
+            .unwrap();
+
+        // 1. Full-text search finds token deep inside long text and produces a match_snippet.
+        let deep = store
+            .search_items(None, &ItemFilter::new("needle-in-haystack"), 20)
+            .unwrap();
+        assert_eq!(deep.len(), 1);
+        assert_eq!(deep[0].tab_name, DEFAULT_TAB_NAME);
+        assert!(deep[0]
+            .match_snippet
+            .as_deref()
+            .is_some_and(|s| s.contains("needle-in-haystack")));
+
+        // 2. Cross-tab search finds items in Work tab & respects pinned/tag filters.
+        let ops = store
+            .search_items(
+                None,
+                &ItemFilter::new("deploy")
+                    .with_pinned_only(true)
+                    .with_tag(Some("ops".to_string())),
+                20,
+            )
+            .unwrap();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0].tab_name, "Work");
+
+        // 3. Unlocked vault items ARE searchable across tabs.
+        let unlocked_secret = store
+            .search_items(None, &ItemFilter::new("vault-only-api-key"), 20)
+            .unwrap();
+        assert_eq!(unlocked_secret.len(), 1);
+        assert_eq!(unlocked_secret[0].tab_name, "Vault");
+
+        // 4. Locking the vault strictly excludes encrypted tab items from search results.
+        store.lock_vault();
+        let locked_secret = store
+            .search_items(None, &ItemFilter::new("vault-only-api-key"), 20)
+            .unwrap();
+        assert!(locked_secret.is_empty());
+
+        let locked_all = store
+            .search_items(None, &ItemFilter::default(), 20)
+            .unwrap();
+        assert!(locked_all.iter().all(|r| !r.item.is_encrypted));
     }
 }

@@ -68,7 +68,19 @@ impl Tray for SecopyTray {
     fn menu(&self) -> Vec<MenuItem<Self>> {
         let mut items: Vec<MenuItem<Self>> = Vec::with_capacity(9);
 
-        // 1. Brand-first primary controls: Dashboard & 1-click Vault security toggle.
+        // 1. Brand-first primary controls: Quick Search, Dashboard & 1-click Vault toggle.
+        items.push(
+            StandardItem {
+                label: "Quick Search".to_string(),
+                icon_data: ICON_RECENT.to_vec(),
+                activate: Box::new(|tray: &mut Self| {
+                    let _ = tray.tx.send(TrayEvent::ToggleQuickSearch);
+                }),
+                ..Default::default()
+            }
+            .into(),
+        );
+
         items.push(
             StandardItem {
                 label: "Dashboard".to_string(),

@@ -29,6 +29,7 @@ pub type Result<T> = std::result::Result<T, IpcError>;
 pub enum IpcCommand {
     Ping,
     Toggle,
+    QuickSearch,
     Show,
     Hide,
     Pause,
@@ -336,5 +337,13 @@ mod tests {
         assert!(resp.ok);
         assert_eq!(resp.data.as_deref(), Some("hello from daemon"));
         handler.await.unwrap();
+    }
+
+    #[test]
+    fn quick_search_command_roundtrips_json() {
+        let encoded = serde_json::to_string(&IpcCommand::QuickSearch).unwrap();
+        assert_eq!(encoded, r#"{"op":"quick_search"}"#);
+        let decoded: IpcCommand = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, IpcCommand::QuickSearch);
     }
 }

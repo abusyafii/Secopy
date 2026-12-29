@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
 use crate::guard::{ClipboardGuard, MimeLimitRule};
+use crate::shortcut::DEFAULT_QUICK_SEARCH_SHORTCUT;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -28,6 +29,7 @@ pub struct AppConfig {
     pub hide_on_copy: bool,
     pub start_hidden: bool,
     pub theme: ThemeMode,
+    /// Global hotkey to summon or dismiss the Quick-Search popup (e.g. `Super+Shift+V`).
     pub toggle_shortcut: String,
     #[serde(deserialize_with = "deserialize_u32_lenient")]
     pub window_width: u32,
@@ -92,7 +94,7 @@ impl Default for AppConfig {
             hide_on_copy: true,
             start_hidden: false,
             theme: ThemeMode::Dark,
-            toggle_shortcut: "Super+Shift+V".to_string(),
+            toggle_shortcut: DEFAULT_QUICK_SEARCH_SHORTCUT.to_string(),
             window_width: 680,
             window_height: 540,
             auto_detect_sensitive: true,

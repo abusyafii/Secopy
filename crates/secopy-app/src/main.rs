@@ -16,7 +16,7 @@ use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use crate::bridge::EventBridge;
-use crate::cli::Cli;
+use crate::cli::{Cli, CliCommand};
 use crate::ui::app::{BootData, SecopyApp};
 
 fn main() -> Result<()> {
@@ -27,9 +27,10 @@ fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    let is_search_cmd = matches!(cli.command, Some(CliCommand::Search));
 
     #[cfg(target_os = "linux")]
-    if cli.command.is_none() {
+    if cli.command.is_none() || is_search_cmd {
         configure_linux_window_backend();
     }
 
@@ -45,6 +46,8 @@ fn main() -> Result<()> {
     let socket_path = paths.ipc_socket_path();
 
     // If a CLI subcommand was specified, forward to running daemon (or execute offline for storage commands).
+    // Exception: `secopy search` cold-starts the daemon directly in Quick-Search mode when offline.
+    let mut start_in_quick_search = false;
     if let Some(subcmd) = cli.command {
         let ipc_cmd = subcmd.into_ipc()?;
         let response =
@@ -64,19 +67,27 @@ fn main() -> Result<()> {
             return Ok(());
         }
 
-        return handle_offline_cli(&paths, ipc_cmd);
+        if matches!(ipc_cmd, IpcCommand::QuickSearch) {
+            info!("Secopy daemon not running; cold-starting directly in Quick-Search mode");
+            start_in_quick_search = true;
+        } else {
+            return handle_offline_cli(&paths, ipc_cmd);
+        }
     }
 
-    // Single-instance check: if Secopy is already running, toggle its window and exit.
+    // Single-instance check: if Secopy is already running, toggle its window (or Quick-Search) and exit.
     let (ipc_guard, ipc_rx) = match runtime.block_on(secopy_ipc::start_server(socket_path.clone()))
     {
         Ok(pair) => pair,
         Err(IpcError::AlreadyRunning) => {
-            info!("Secopy is already running; sending toggle command");
-            let _ = runtime.block_on(secopy_ipc::try_send_command(
-                &socket_path,
-                IpcCommand::Toggle,
-            ))?;
+            let cmd = if start_in_quick_search {
+                info!("Secopy is already running; sending quick_search command");
+                IpcCommand::QuickSearch
+            } else {
+                info!("Secopy is already running; sending toggle command");
+                IpcCommand::Toggle
+            };
+            let _ = runtime.block_on(secopy_ipc::try_send_command(&socket_path, cmd))?;
             return Ok(());
         }
         Err(err) => return Err(err.into()),
@@ -106,6 +117,7 @@ fn main() -> Result<()> {
         runtime.block_on(secopy_platform::init_platform(&config.toggle_shortcut));
     let clipboard = platform_services.clipboard.clone();
     let tray = platform_services.tray.clone();
+    let shortcut = platform_services.shortcut.clone();
     let bridge = EventBridge::spawn(platform_services, ipc_rx, storage.clone(), runtime.handle());
 
     let boot_data = BootData {
@@ -115,8 +127,10 @@ fn main() -> Result<()> {
         script_engine,
         clipboard,
         tray,
+        shortcut,
         bridge,
         start_hidden: cli.start_hidden,
+        start_in_quick_search,
         ipc_guard,
         runtime,
     };

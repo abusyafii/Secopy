@@ -5,6 +5,7 @@ pub mod error;
 pub mod filter;
 pub mod guard;
 pub mod model;
+pub mod shortcut;
 
 pub const APP_NAME: &str = "Secopy";
 pub const APP_ID: &str = "io.github.abusyafii.secopy";
@@ -22,3 +23,4 @@ pub use error::{CoreError, Result};
 pub use filter::ItemFilter;
 pub use guard::{ClipboardGuard, MimeLimitRule};
 pub use model::{ClipboardContent, ClipboardItem, ContentKind, Tab};
+pub use shortcut::{HotkeySpec, DEFAULT_QUICK_SEARCH_SHORTCUT};
