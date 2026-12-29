@@ -80,11 +80,16 @@ impl ClipboardEngine for GnomeClipboardEngine {
                 .await
                 .map_err(|e| PlatformError::ClipboardOperation(e.to_string()))?;
 
-            // Write primary format (prefer image/png or text/plain).
+            // Write primary format (prefer image/png or UTF-8 text/plain for Wayland/XWayland compatibility).
             if let Some((mime, bytes)) = select_primary_write_format(&formats) {
+                let wire_mime = if mime == MIME_TEXT_PLAIN {
+                    MIME_TEXT_PLAIN_UTF8
+                } else {
+                    mime
+                };
                 let value = Value::from(bytes.to_vec());
                 proxy
-                    .set_clipboard_data(CLIPBOARD_TYPE_CLIPBOARD, mime, &value)
+                    .set_clipboard_data(CLIPBOARD_TYPE_CLIPBOARD, wire_mime, &value)
                     .await
                     .map_err(|e| PlatformError::ClipboardOperation(e.to_string()))?;
             }

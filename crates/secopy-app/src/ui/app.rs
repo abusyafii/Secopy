@@ -3556,7 +3556,7 @@ impl SecopyApp {
     }
 
     fn exec_ipc_copy(
-        &self,
+        &mut self,
         index: Option<usize>,
         text: Option<String>,
         tab_name: Option<&str>,
@@ -3582,7 +3582,17 @@ impl SecopyApp {
                     return IpcResponse::err("vault is locked");
                 }
                 match self.clipboard.set_content(&item.as_content()) {
-                    Ok(()) => IpcResponse::ok("copied"),
+                    Ok(()) => {
+                        let _ = self.storage.bump_item(item.id);
+                        if self.main_window.is_some() && item.tab_id == self.active_tab_id {
+                            self.reload_active_tab();
+                        }
+                        if self.quick_search_window.is_some() {
+                            self.refresh_quick_search_results();
+                        }
+                        self.sync_tray();
+                        IpcResponse::ok("copied")
+                    }
                     Err(err) => IpcResponse::err(err.to_string()),
                 }
             }
@@ -4443,6 +4453,7 @@ impl SecopyApp {
         }
 
         if let Err(err) = self.clipboard.set_content(&payload) {
+            warn!(item_id, error = %err, "failed to write selected item to clipboard");
             self.status_banner = Some(format!("Copy failed: {err}"));
             return if from_quick_search {
                 self.close_quick_search_window()
@@ -4450,6 +4461,15 @@ impl SecopyApp {
                 Task::none()
             };
         }
+
+        if let Err(err) = self.storage.bump_item(item_id) {
+            warn!(item_id, error = %err, "failed to bump copied item to top");
+        }
+        if self.main_window.is_some() && item.tab_id == self.active_tab_id {
+            self.reload_active_tab();
+            self.selected_index = 0;
+        }
+        self.sync_tray();
 
         self.status_banner = None;
         self.transform_item_id = None;

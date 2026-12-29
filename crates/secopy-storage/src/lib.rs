@@ -1266,6 +1266,39 @@ impl Storage {
         Ok(true)
     }
 
+    /// Moves an existing item to the top of its tab and refreshes `updated_at`
+    /// so it becomes the latest copy in both single-tab and cross-tab views.
+    pub fn bump_item(&self, item_id: i64) -> Result<bool> {
+        let now_str = Utc::now().to_rfc3339();
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+
+        let tab_id: Option<i64> = tx
+            .query_row(
+                "SELECT tab_id FROM items WHERE id = ?1",
+                params![item_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        let Some(tab_id) = tab_id else {
+            return Ok(false);
+        };
+
+        let top_pos: i64 = tx.query_row(
+            "SELECT COALESCE(MIN(position), 0) - 1 FROM items WHERE tab_id = ?1",
+            params![tab_id],
+            |r| r.get(0),
+        )?;
+
+        let affected = tx.execute(
+            "UPDATE items SET position = ?1, updated_at = ?2 WHERE id = ?3",
+            params![top_pos, now_str, item_id],
+        )?;
+        tx.commit()?;
+        Ok(affected > 0)
+    }
+
     /// Moves an item to another tab, preserving tags, pin, and note across encryption boundaries.
     pub fn move_item_to_tab(&self, item_id: i64, target_tab_id: i64) -> Result<()> {
         let item = self
@@ -1929,6 +1962,17 @@ mod tests {
         let list = store.list_items(default_tab.id, 10).unwrap();
         assert_eq!(list[0].id, item1.id);
         assert_eq!(list[1].id, item2.id);
+
+        // Bumping an older item promotes it to the top of both tab listing and cross-tab search.
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        assert!(store.bump_item(item2.id).unwrap());
+        let bumped_tab = store.list_item_summaries(default_tab.id, 10).unwrap();
+        assert_eq!(bumped_tab[0].id, item2.id);
+        let bumped_search = store
+            .search_items(None, &ItemFilter::default(), 10)
+            .unwrap();
+        assert_eq!(bumped_search[0].item.id, item2.id);
+        assert!(!store.bump_item(999_999).unwrap());
 
         let edited = store.update_item_text(item1.id, "one edited").unwrap();
         assert_eq!(edited.primary_text().as_deref(), Some("one edited"));
