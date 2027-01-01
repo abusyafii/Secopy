@@ -33,7 +33,7 @@ use tracing::{info, warn};
 
 use crate::bridge::{AppEvent, EventBridge};
 use crate::ui::icons::{glyph, icon_btn, Icon, IconTone};
-use crate::ui::style;
+use crate::ui::{style, system_theme};
 
 const MAX_DISPLAY_ITEMS: usize = 250;
 const INITIAL_VISIBLE_ITEMS: usize = 40;
@@ -71,6 +71,7 @@ pub enum Message {
     QuickSearchOpened(window::Id),
     QuickSearchQueryChanged(String),
     QuickSearchClearQuery,
+    QuickSearchClearHistory,
     QuickSearchCopyItem(i64),
     QuickSearchOpenDashboard,
     ShortcutInputChanged(String),
@@ -120,6 +121,7 @@ pub enum Message {
     CancelEditor,
     ToggleMonitoring,
     ToggleTheme,
+    SetTheme(ThemeMode),
     ToggleSettings,
     ToggleHideOnCopy,
     ToggleAutoPaste,
@@ -490,6 +492,29 @@ impl SecopyApp {
                 self.quick_search_query.clear();
                 self.quick_search_selected = 0;
                 self.refresh_quick_search_results();
+                Task::batch([
+                    text_input::focus(self.quick_search_input_id.clone()),
+                    self.snap_quick_search_scroll(),
+                ])
+            }
+            Message::QuickSearchClearHistory => {
+                let target_tab_id = self
+                    .storage
+                    .default_tab()
+                    .map_or(self.active_tab_id, |t| t.id);
+                if let Err(err) = self.storage.clear_tab(target_tab_id) {
+                    warn!(error = %err, "quick-search clear history failed");
+                } else {
+                    self.quick_search_thumbs.clear();
+                    self.image_thumbs.clear();
+                    self.revealed_items.clear();
+                    self.quick_search_selected = 0;
+                    self.refresh_quick_search_results();
+                    if self.main_window.is_some() {
+                        self.reload_active_tab();
+                    }
+                    self.sync_tray();
+                }
                 Task::batch([
                     text_input::focus(self.quick_search_input_id.clone()),
                     self.snap_quick_search_scroll(),
@@ -961,8 +986,20 @@ impl SecopyApp {
             Message::ToggleTheme => {
                 self.config.theme = match self.config.theme {
                     ThemeMode::Dark => ThemeMode::Light,
-                    ThemeMode::Light => ThemeMode::Dark,
+                    ThemeMode::Light => ThemeMode::System,
+                    ThemeMode::System => ThemeMode::Dark,
                 };
+                if self.config.theme == ThemeMode::System {
+                    system_theme::refresh();
+                }
+                self.save_config();
+                Task::none()
+            }
+            Message::SetTheme(next) => {
+                self.config.theme = next;
+                if next == ThemeMode::System {
+                    system_theme::refresh();
+                }
                 self.save_config();
                 Task::none()
             }
@@ -1492,8 +1529,9 @@ impl SecopyApp {
         };
 
         let (theme_icon, theme_tip) = match mode {
-            ThemeMode::Dark => (Icon::Sun, "Switch to Light theme"),
-            ThemeMode::Light => (Icon::Moon, "Switch to Dark theme"),
+            ThemeMode::Dark => (Icon::Sun, "Theme: Dark (click for Light)"),
+            ThemeMode::Light => (Icon::Monitor, "Theme: Light (click for System Accent)"),
+            ThemeMode::System => (Icon::Moon, "Theme: System Accent (click for Dark)"),
         };
 
         let mut search_row = row![
@@ -2089,8 +2127,51 @@ impl SecopyApp {
         .spacing(8)
         .align_y(Alignment::Center);
 
+        let sys_accent = system_theme::current();
+        let system_label = format!(
+            "System ({} · {})",
+            if sys_accent.is_dark { "Dark" } else { "Light" },
+            sys_accent.hex_accent(),
+        );
+        let theme_chip =
+            |icon: Icon, label: String, active: bool, msg: Message| -> Element<'_, Message> {
+                let fg = if active { p.accent } else { p.text_muted };
+                button(
+                    row![glyph(icon, 13.0, fg), text(label).size(11.5)]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                )
+                .padding([5, 11])
+                .style(style::setting_toggle_chip(mode, active))
+                .on_press(msg)
+                .into()
+            };
+
         // 1. General & History Limits
         let general_section = column![
+            text("Appearance").size(11.5).color(p.text_secondary),
+            row![
+                theme_chip(
+                    Icon::Moon,
+                    "Dark".to_string(),
+                    mode == ThemeMode::Dark,
+                    Message::SetTheme(ThemeMode::Dark),
+                ),
+                theme_chip(
+                    Icon::Sun,
+                    "Light".to_string(),
+                    mode == ThemeMode::Light,
+                    Message::SetTheme(ThemeMode::Light),
+                ),
+                theme_chip(
+                    Icon::Monitor,
+                    system_label,
+                    mode == ThemeMode::System,
+                    Message::SetTheme(ThemeMode::System),
+                ),
+            ]
+            .spacing(6)
+            .align_y(Alignment::Center),
             text("General & History").size(11.5).color(p.text_secondary),
             row![
                 toggle_chip(
@@ -3091,11 +3172,20 @@ impl SecopyApp {
         }
 
         let count_text = format!("{}", self.quick_search_results.len());
-        search_row = search_row.push(
-            container(text(count_text).size(10.5))
-                .padding([2, 7])
-                .style(style::keycap_badge(mode)),
-        );
+        search_row = search_row
+            .push(
+                container(text(count_text).size(10.5))
+                    .padding([2, 7])
+                    .style(style::keycap_badge(mode)),
+            )
+            .push(icon_btn(
+                mode,
+                Icon::Flame,
+                "Clear unpinned items",
+                IconTone::Danger,
+                15.0,
+                Message::QuickSearchClearHistory,
+            ));
 
         let search_header = container(search_row).padding([8, 12]).width(Length::Fill);
 
@@ -4271,6 +4361,9 @@ impl SecopyApp {
     }
 
     fn open_quick_search_window(&mut self) -> Task<Message> {
+        if self.config.theme == ThemeMode::System {
+            system_theme::refresh();
+        }
         if let Some(id) = self.quick_search_window {
             self.refresh_quick_search_results();
             return Task::batch([
@@ -4616,6 +4709,9 @@ impl SecopyApp {
     }
 
     fn open_main_window(&mut self) -> Task<Message> {
+        if self.config.theme == ThemeMode::System {
+            system_theme::refresh();
+        }
         if let Some(id) = self.main_window {
             return Task::batch([
                 window::gain_focus(id),

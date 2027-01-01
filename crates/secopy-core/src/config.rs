@@ -16,6 +16,7 @@ pub enum ThemeMode {
     #[default]
     Dark,
     Light,
+    System,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

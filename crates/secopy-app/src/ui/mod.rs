@@ -4,3 +4,4 @@ pub mod app;
 pub mod font;
 pub mod icons;
 pub mod style;
+pub mod system_theme;
