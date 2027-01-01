@@ -6,7 +6,6 @@
 
 **A secure, keyboard-first clipboard manager written in pure Rust.**
 
-[![CI](https://github.com/abusyafii/Secopy/actions/workflows/ci.yml/badge.svg)](https://github.com/abusyafii/Secopy/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-1.86%2B-orange?logo=rust)](https://www.rust-lang.org/)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/License-GPL--3.0--or--later-10B981.svg)](LICENSE)
 [![Platforms](https://img.shields.io/badge/Platform-Linux%20%7C%20Windows%20%7C%20macOS-38BDF8.svg)](#architecture)
